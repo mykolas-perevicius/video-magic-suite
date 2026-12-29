@@ -197,11 +197,11 @@ class Exports(CliTests):
     def test_late_failure(self):
         # One real encoder succeeds while another fails. Neither should publish.
         folder = Path(tempfile.mkdtemp(dir=self.root))
-        main = runpy.run_path(str(ROOT / MAIN))['main']
+        module = runpy.run_path(str(ROOT / MAIN))
         real_run = subprocess.run
 
         def fail_square(cmd, **kwargs):
-            if 'IG1080x1080' in cmd[-1]:
+            if cmd[0] == 'ffmpeg' and 'IG1080x1080' in cmd[-1]:
                 raise subprocess.CalledProcessError(7, cmd)
             return real_run(cmd, **kwargs)
 
@@ -209,5 +209,5 @@ class Exports(CliTests):
                 '--fps', '15', '-o', str(folder)]
         with patch.object(sys, 'argv', argv), patch.object(subprocess, 'run', fail_square):
             with self.assertRaises(subprocess.CalledProcessError):
-                main(main.__globals__['parse_args']())
+                module['main'](module['parse_args']())
         self.assertEqual(list(folder.iterdir()), [])
