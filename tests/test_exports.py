@@ -63,6 +63,8 @@ class Exports(CliTests):
             self.assertEqual(Fraction(video[key]), fps)
         self.assertAlmostEqual(float(data['format']['duration']), .4, delta=max(.025, 1/fps))
         self.assertAlmostEqual(float(video['duration']), .4, delta=1/fps)
+        if fps == 15:
+            self.assertEqual(int(video['nb_frames']), 6)
         self.assertEqual(len(audio), tracks)
         for stream in audio:
             self.assertEqual(stream['codec_name'], 'aac')

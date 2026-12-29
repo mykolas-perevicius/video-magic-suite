@@ -121,9 +121,11 @@ def mixes(args):
                 raise ValueError(f'Empty mix in {path}')
 
 
-def inputs(args):
+def inputs(args, preview_time=None):
     cmd = ['ffmpeg', '-nostdin', '-n', '-v', 'error', '-xerror']
-    if args.trim:
+    if preview_time is not None:
+        cmd += ['-ss', str((args.trim or [0])[0] + preview_time)]
+    elif args.trim:
         start, end = args.trim
         cmd += ['-ss', str(start), '-t', str(end-start)]
     return cmd + ['-i', str(args.input.absolute())]
@@ -158,16 +160,18 @@ def video_filters(args, width, height, duration):
         scale = f'scale={width}:{height}:flags=lanczos'
     else:
         scale = "scale='round(540*dar)*2':1080:flags=lanczos"
-    if args.preview and (args.focus == 'auto' or args.subtitles):
-        filters.append(f'trim=start={max(0, duration/2 - .04)}')
-    elif args.preview:
-        pass
+    if args.preview:
+        if args.focus == 'auto' or args.subtitles:
+            filters.append(f'trim=start={max(0, duration/2 - .04)}')
     elif args.interpolate or args.max:
         # minterpolate needs future frames to emit the tail of the clip.
         filters.extend(['tpad=stop=4:stop_mode=clone', f'minterpolate=fps={args.fps}',
                         f'trim=duration={duration}'])
     else:
-        filters.append(f'fps={args.fps}')
+        # FFmpeg 8+ can round a final VFR packet beyond the container end.
+        # Bound the CFR timeline without changing the input presentation times.
+        frames = max(1, math.floor(duration * args.fps + .5))
+        filters.extend([f'fps={args.fps}', f'trim=end_frame={frames}'])
     filters.append(scale)
     sharpen = '5:5:0.8:3:3:0.4' if args.max or args.ultra else '5:5:0.5:5:5:0.2'
     filters.extend(['setsar=1', 'format=yuv420p', 'unsharp=' + sharpen])
@@ -194,11 +198,11 @@ def encoding(args):
 
 def command(args, target, duration, tracks, extras):
     name, width, height = target
-    cmd = inputs(args)
+    seek = None
     if args.preview and args.focus != 'auto' and not args.subtitles:
         # Seek once per size instead of decoding half of a long clip repeatedly.
-        start = (args.trim or [0])[0] + max(0, duration/2 - .04)
-        cmd = cmd[:6] + ['-ss', str(start), '-i', str(args.input.absolute())]
+        seek = max(0, duration/2 - .04)
+    cmd = inputs(args, seek)
     graph = ['[0:V:0]' + video_filters(args, width, height, duration) + '[picture]']
     video = '[picture]'
     if args.watermark:
