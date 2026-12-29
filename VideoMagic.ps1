@@ -45,7 +45,7 @@ $ErrorActionPreference = 'Stop'
 if ($OverlaysCsv) {
     throw 'OverlaysCsv is unsupported. Use -Watermark or -Subtitles.'
 }
-$python = Get-Command python3, python -CommandType Application -ErrorAction SilentlyContinue |
+$python = Get-Command python, python3 -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1
 if (-not $python) { throw 'Install Python 3 and add it to PATH.' }
 

@@ -31,3 +31,36 @@ def generate(root):
                     'sine=f=880:d=0.2', root / 'tone.wav'], check=True)
     (root / 'mix.csv').write_text('file,start,volume\ntone.wav,0.05,0.5\n')
     (root / 'caption.srt').write_text('1\n00:00:00,000 --> 00:00:00,390\nHello\n')
+
+
+def phone_clips(root):
+    for transfer in ('smpte2084', 'arib-std-b67'):
+        convert = ('zscale=matrixin=709:primariesin=709:transferin=709:rangein=limited:'
+                   f'matrix=2020_ncl:primaries=2020:transfer={transfer}:npl=100,format=yuv420p10le')
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i',
+            'smptebars=size=320x180:rate=20:duration=0.4', '-vf', convert,
+            '-c:v', 'ffv1', '-color_trc', transfer, '-colorspace', 'bt2020nc',
+            '-color_primaries', 'bt2020', root / (transfer + '.mkv')], check=True)
+
+    # White flashes and audio bursts start together at .5s and 1.5s.
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i',
+        'color=black:s=320x180:r=30:d=2', '-f', 'lavfi', '-i',
+        "aevalsrc='if(between(mod(t,1),0.5,0.65),0.3*sin(2764*t),0)':s=48000:d=2",
+        '-vf', "drawbox=color=white:t=fill:enable='between(mod(t,1),0.5,0.65)',"
+               "select='not(mod(n,3))+gte(n,30)'", '-fps_mode', 'vfr',
+        '-c:v', 'libx264', '-c:a', 'aac', root / 'flashes.mov'], check=True)
+
+
+def focus_clips(root):
+    for name, source in [
+        ('runner', 'color=black:s=480x270:d=2:r=24[bg];color=white:s=42x56:d=2:r=24[box];'
+                   "[bg][box]overlay=x='45+155*t':y=100"),
+        ('still', 'color=black:s=480x270:d=0.5:r=20,'
+                  'drawbox=x=0:y=0:w=160:h=270:color=red:t=fill,'
+                  'drawbox=x=160:y=0:w=160:h=270:color=green:t=fill,'
+                  'drawbox=x=320:y=0:w=160:h=270:color=blue:t=fill'),
+    ]:
+        subprocess.run(['ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i', source,
+                        '-c:v', 'libx264', root / (name + '.mp4')], check=True)

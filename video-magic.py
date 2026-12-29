@@ -2,7 +2,9 @@
 """Crop, enhance and publish MP4 exports without replacing existing files."""
 
 import argparse
+import copy
 import csv
+import hashlib
 import json
 import math
 import os
@@ -15,6 +17,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
+
+from framing import contact_sheet, focus_value, framing, track
+from settings import byte_limit, parse_with_presets, save_preset, seconds
 
 FORMATS = {
     'youtube': ('YT1080p', 1920, 1080),
@@ -29,7 +34,12 @@ QUALITY = {'excellent': 15, 'near-lossless': 10, 'lossless': 0}
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument('input', type=Path)
+    parser.add_argument('input', type=Path, help='clip or folder of clips')
+    parser.add_argument('--focus', type=focus_value, default='centre',
+                        help='left, centre, right, 0–100%% or auto')
+    parser.add_argument('--preview', action='store_true', help='only create a PNG crop sheet')
+    parser.add_argument('--trim', nargs=2, type=seconds, metavar=('START', 'END'))
+    parser.add_argument('--max-size', type=byte_limit, help='two-pass file cap, e.g. 25MB')
     parser.add_argument('-o', '--output-dir', '--output', type=Path)
     parser.add_argument('-c', '--crop', type=int, default=8, help='percent per side (0–49)')
     parser.add_argument('-p', '--preset', choices=PRESETS, default='quality')
@@ -56,7 +66,12 @@ def parse_args():
     parser.add_argument('--keep-temp', action='store_true', help='retain staging directory')
     parser.add_argument('--dry-run', action='store_true', help='print commands without writing files')
     parser.add_argument('-v', '--version', action='version', version='VideoMagic 2.0')
-    args = parser.parse_args()
+    args = parse_with_presets(parser, FORMATS)
+    if args.trim and args.trim[0] >= args.trim[1]:
+        parser.error('trim end must be after start')
+    if args.max_size is not None and (args.max_size < 4096 or args.max or
+            args.quality == 'lossless' or args.encoder not in (None, 'x264')):
+        parser.error('--max-size needs lossy x264 and at least 4096 bytes')
     if not 0 <= args.crop < 50 or args.fps <= 0 or args.parallel <= 0:
         parser.error('crop must be 0–49 and fps and parallel must be positive')
     if args.max and args.quality:
@@ -106,10 +121,20 @@ def mixes(args):
                 raise ValueError(f'Empty mix in {path}')
 
 
+def inputs(args):
+    cmd = ['ffmpeg', '-nostdin', '-n', '-v', 'error', '-xerror']
+    if args.trim:
+        start, end = args.trim
+        cmd += ['-ss', str(start), '-t', str(end-start)]
+    return cmd + ['-i', str(args.input.absolute())]
+
+
 def targets(args):
     selected = [key for i, key in enumerate(FORMATS) if getattr(args, key)
                 or args.all_formats or (args.all and (not args.bash_compat or i < 3))]
     tag = '_MAX' if args.max else f'_ULTRA_{args.quality.upper()}' if args.ultra else ''
+    if not selected and args.preview and not tag:
+        selected = list(FORMATS)
     if not selected and tag:
         selected = ['youtube']
     for key in selected or [None]:
@@ -119,18 +144,25 @@ def targets(args):
 
 def video_filters(args, width, height, duration):
     filters = []
+    if args.hdr:
+        filters.extend(['zscale=transfer=linear:npl=100', 'format=gbrpf32le',
+                        'zscale=primaries=bt709', 'tonemap=mobius:desat=2:peak=10',
+                        'zscale=transfer=bt709:matrix=bt709:range=limited',
+                        'format=yuv420p'])
     if args.max:
         filters.append('yadif=deint=interlaced')
     if args.crop:
         filters.append(f'crop=trunc(iw*{100-2*args.crop}/200)*2:ih')
     if width:
-        # Center crop in display space, including non-square input pixels.
-        ratio = f'{width}/{height}'
-        filters.append(f"crop='min(iw,ih*{ratio}/sar)':'min(ih,iw*sar/({ratio}))'")
+        filters.append(framing(args.focus, width, height))
         scale = f'scale={width}:{height}:flags=lanczos'
     else:
         scale = "scale='round(540*dar)*2':1080:flags=lanczos"
-    if args.interpolate or args.max:
+    if args.preview and (args.focus == 'auto' or args.subtitles):
+        filters.append(f'trim=start={max(0, duration/2 - .04)}')
+    elif args.preview:
+        pass
+    elif args.interpolate or args.max:
         # minterpolate needs future frames to emit the tail of the clip.
         filters.extend(['tpad=stop=4:stop_mode=clone', f'minterpolate=fps={args.fps}',
                         f'trim=duration={duration}'])
@@ -162,7 +194,11 @@ def encoding(args):
 
 def command(args, target, duration, tracks, extras):
     name, width, height = target
-    cmd = ['ffmpeg', '-nostdin', '-n', '-v', 'error', '-xerror', '-i', str(args.input.absolute())]
+    cmd = inputs(args)
+    if args.preview and args.focus != 'auto' and not args.subtitles:
+        # Seek once per size instead of decoding half of a long clip repeatedly.
+        start = (args.trim or [0])[0] + max(0, duration/2 - .04)
+        cmd = cmd[:6] + ['-ss', str(start), '-i', str(args.input.absolute())]
     graph = ['[0:V:0]' + video_filters(args, width, height, duration) + '[picture]']
     video = '[picture]'
     if args.watermark:
@@ -170,6 +206,9 @@ def command(args, target, duration, tracks, extras):
         graph.append('[picture][1:v:0]overlay=W-w-16:H-h-16[marked]')
         video = '[marked]'
 
+    if args.preview:
+        return cmd + ['-filter_complex', ';'.join(graph), '-map', video, '-frames:v', '1',
+                      '-c:v', 'png', '-f', 'image2pipe', '-']
     audio = []
     if extras:
         labels = ['[0:a:0]'] if tracks else ['[bed]']
@@ -187,18 +226,88 @@ def command(args, target, duration, tracks, extras):
         graph.append(f'{source}atrim=duration={duration},loudnorm=I=-16:TP=-1.5:LRA=11[a{i}]')
         maps.extend(['-map', f'[a{i}]'])
     cmd.extend(['-filter_complex', ';'.join(graph), *maps, *encoding(args), '-pix_fmt', 'yuv420p'])
+    if args.hdr:
+        cmd.extend(['-colorspace', 'bt709', '-color_primaries', 'bt709',
+                    '-color_trc', 'bt709', '-color_range', 'tv'])
     if audio:
         bitrate = '320k' if args.max or args.ultra else '192k'
         cmd.extend(['-c:a', 'aac', '-b:a', bitrate, '-ar', '48000'])
     return cmd + ['-movflags', '+faststart', './' + name]
 
 
-def export(args):
+def passes(cmd, bitrate, attempt):
+    # Use separate logs for concurrent targets and new paths on each retry.
+    index = cmd.index('-crf')
+    common = cmd[:index] + ['-b:v', str(bitrate)] + cmd[index+2:-1]
+    key = hashlib.sha256(cmd[-1].encode()).hexdigest()[:12]
+    common += ['-passlogfile', f'pass-{attempt}-{key}']
+    yield common + ['-pass', '1', '-f', 'null', '-']
+    yield common + ['-pass', '2', cmd[-1]]
+
+
+def encode(args, stage, cmd, duration, tracks):
+    def run(command_line):
+        if args.dry_run:
+            print(shlex.join(command_line))
+        else:
+            subprocess.run(command_line, cwd=stage, check=True)
+
+    if not args.max_size or args.preview:
+        run(cmd)
+        return
+    # Allow for MP4 boxes, audio packets and imperfect rate control.
+    audio = tracks * (320000 if args.ultra else 192000)
+    bitrate = int((args.max_size * .96 - 3072) * 8 / duration - audio)
+    for attempt in range(4):
+        if bitrate < 16000:
+            break
+        for step in passes(cmd, bitrate, attempt):
+            run(step)
+        if args.dry_run:
+            return
+        output = stage / cmd[-1]
+        actual = output.stat().st_size
+        if actual < args.max_size:
+            return
+        output.unlink()
+        bitrate = int(bitrate * .9 * args.max_size / actual)
+    raise ValueError(f'Cannot fit {cmd[-1]} under {args.max_size} bytes. '
+                     'Shorten the trim or increase --max-size.')
+
+
+def verify(path, job, args, duration, tracks):
+    name, width, height = job
+    length, video, count = media(path)
+    if count != tracks:
+        raise ValueError(f'Unexpected audio count in {name}')
+    if abs(length - duration) > 1 / args.fps + .025:
+        raise ValueError(f'Unexpected duration in {name}: {length}s (wanted {duration}s)')
+    if (video['height'] != height or (width and video['width'] != width)
+            or video.get('sample_aspect_ratio') != '1:1'
+            or Fraction(video['avg_frame_rate']) != args.fps):
+        raise ValueError(f'Unexpected dimensions, pixel aspect or frame rate in {name}')
+    if args.max_size and path.stat().st_size >= args.max_size:
+        raise ValueError(f'{name} exceeds the byte limit')
+    if args.hdr and any(video.get(key) != 'bt709' for key in
+                        ('color_space', 'color_transfer', 'color_primaries')):
+        raise ValueError(f'Unexpected SDR colour tags in {name}')
+
+
+def export(args, batch=False):
     for path in (args.input, args.watermark, args.subtitles):
         if path and not path.is_file():
             raise ValueError(f'File not found: {path}')
-    duration, _, tracks = media(args.input.absolute())
+    duration, video, tracks = media(args.input.absolute())
+    args.hdr = video.get('color_transfer') in ('smpte2084', 'arib-std-b67')
+    if args.hdr:
+        print('Tone mapping HDR to limited-range BT.709 SDR', file=sys.stderr)
+    if args.trim:
+        start, end = args.trim
+        if end > duration + .001:
+            raise ValueError(f'Trim exceeds clip duration ({duration}s)')
+        duration = end - start
     extras = list(mixes(args))
+    expected = max(tracks, int(bool(extras)))
     destination = (args.output_dir or args.input.parent).absolute()
     jobs = list(targets(args))
     commands = [command(args, job, duration, tracks, extras) for job in jobs]
@@ -207,11 +316,26 @@ def export(args):
         if args.subtitles:
             print(f'Copy {args.subtitles} to caption.srt')
         for cmd in commands:
-            print(shlex.join(cmd))
-        return
+            encode(args, None, cmd, duration, expected)
+        return True
 
     destination.mkdir(parents=True, exist_ok=True)
     names = [name for name, _, _ in jobs]
+    if args.preview:
+        names = [f'{args.input.stem}_preview.png']
+    if batch:
+        # Match both the source and the recipe. A changed file or settings
+        # mismatch is a conflict, never permission to replace an old post.
+        files = [args.input, args.watermark, args.subtitles, *(e[0] for e in extras)]
+        stamps = [(p.stat().st_size, p.stat().st_mtime_ns) for p in files if p]
+        recipe = json.dumps([commands, stamps, args.max_size, args.focus])
+        key = hashlib.sha256(recipe.encode()).hexdigest()[:24]
+        marker = f'.finished-{key}.json'
+        receipt = destination / marker
+        if receipt.is_file() and all((destination / n).is_file() for n in names):
+            sizes = {n: (destination / n).stat().st_size for n in names}
+            if json.loads(receipt.read_text()) == sizes:
+                return False
     for name in names:
         if os.path.lexists(destination / name):
             raise FileExistsError(f'Refusing to replace {destination / name}')
@@ -221,22 +345,27 @@ def export(args):
         if args.subtitles:
             shutil.copyfile(args.subtitles, stage / 'caption.srt')
         start = time.monotonic()
-        with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-            futures = [pool.submit(subprocess.run, cmd, cwd=stage, check=True) for cmd in commands]
-            for future in futures:
-                future.result()
+        if args.focus == 'auto':
+            track(inputs(args), args.crop, stage)
+        if args.preview:
+            labels = {'youtube': 'YouTube', 'tiktok': 'TikTok', 'instagram': 'Instagram',
+                      'reels': 'Reels', 'cinematic': 'Cinematic'}
+            sites = {(w, h): labels[key] for key, (_, w, h) in FORMATS.items()}
+            frames = [(sites[w, h], w, h, cmd) for (_, w, h), cmd in zip(jobs, commands)]
+            contact_sheet(stage, names[0], frames)
+        else:
+            with ThreadPoolExecutor(max_workers=args.parallel) as pool:
+                futures = [pool.submit(encode, args, stage, cmd, duration, expected)
+                           for cmd in commands]
+                for future in futures:
+                    future.result()
+            for job in jobs:
+                verify(stage / job[0], job, args, duration, expected)
         elapsed = time.monotonic() - start
-        for name, width, height in jobs:
-            length, video, count = media(stage / name)
-            if count != max(tracks, int(bool(extras))):
-                raise ValueError(f'Unexpected audio count in {name}')
-            if abs(length - duration) > 1 / args.fps + .025:
-                raise ValueError(f'Unexpected duration in {name}: {length}s (wanted {duration}s)')
-            if (video['height'] != height or (width and video['width'] != width)
-                    or video.get('sample_aspect_ratio') != '1:1'
-                    or Fraction(video['avg_frame_rate']) != args.fps):
-                raise ValueError(f'Unexpected dimensions, pixel aspect or frame rate in {name}')
-        if args.metrics or args.ultra:
+        if batch:
+            sizes = {n: (stage / n).stat().st_size for n in names}
+            (stage / marker).write_text(json.dumps(sizes))
+        if (args.metrics or args.ultra) and not args.preview:
             log = f'perf_log_{time.time_ns()}.txt'
             size = sum((stage / name).stat().st_size for name in names)
             level = 'lossless' if args.max else args.quality or args.preset
@@ -250,6 +379,9 @@ def export(args):
             # Atomic create without replacement, even if another job finished meanwhile.
             os.link(stage / name, destination / name)
             print(destination / name)
+        if batch and not receipt.exists():
+            os.link(stage / marker, receipt)
+        return True
     finally:
         if args.keep_temp:
             print(f'Staging directory: {stage}')
@@ -257,8 +389,40 @@ def export(args):
             shutil.rmtree(stage)
 
 
+ERRORS = (OSError, ValueError, csv.Error, subprocess.CalledProcessError)
+
+
+def main(args):
+    if args.save_preset and not args.dry_run:
+        save_preset(args)
+    if not args.input.is_dir():
+        export(args)
+        return
+    root = args.output_dir or args.input / 'exports'
+    suffixes = {'.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.mts', '.m2ts'}
+    done = skipped = failed = 0
+    for path in sorted(args.input.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in suffixes:
+            continue
+        clip = copy.copy(args)
+        clip.input = path
+        clip.output_dir = root / path.name
+        try:
+            if export(clip, batch=True):
+                done += 1
+            else:
+                skipped += 1
+                print(f'Skipped {path.name}')
+        except ERRORS as exc:
+            print(f'Failed {path.name}: {exc}', file=sys.stderr)
+            failed += 1
+    print(f"{done} {'planned' if args.dry_run else 'finished'}, {skipped} skipped, {failed} failed")
+    if failed:
+        sys.exit(1)
+
+
 if __name__ == '__main__':
     try:
-        export(parse_args())
-    except (OSError, ValueError, csv.Error, subprocess.CalledProcessError) as exc:
+        main(parse_args())
+    except ERRORS as exc:
         sys.exit(f'VideoMagic failed: {exc}')

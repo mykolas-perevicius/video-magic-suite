@@ -1,4 +1,5 @@
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -21,7 +22,21 @@ IG = (1080, 1080)
 ALL = [YT, TT, IG, (1080, 1350), (3840, 1600)]
 
 
-class Exports(unittest.TestCase):
+class CliTests(unittest.TestCase):
+    def cli(self, script, *args, fail=False):
+        bash = r'C:\Program Files\Git\bin\bash.exe' if os.name == 'nt' else 'bash'
+        runner = {BASH: [bash], 'VideoMagic.ps1': ['pwsh', '-NoProfile', '-File']}
+        script_path = (ROOT / script).as_posix()
+        result = subprocess.run(
+            [*runner.get(script, [sys.executable]), script_path, *args],
+            cwd=self.root, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode == 0, not fail, result.stdout + result.stderr)
+        if fail:
+            self.assertTrue(result.stderr)
+        return result.stdout
+
+
+class Exports(CliTests):
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory(prefix="video's tests ")
@@ -33,16 +48,6 @@ class Exports(unittest.TestCase):
     def tearDown(self):
         for path, data in self.originals.items():
             self.assertEqual(path.read_bytes(), data, path)
-
-    def cli(self, script, *args, fail=False):
-        runner = {BASH: ['bash'], 'VideoMagic.ps1': ['pwsh', '-NoProfile', '-File']}
-        result = subprocess.run(
-            [*runner.get(script, [sys.executable]), ROOT / script, *args],
-            cwd=self.root, capture_output=True, text=True, timeout=180)
-        self.assertEqual(result.returncode == 0, not fail, result.stdout + result.stderr)
-        if fail:
-            self.assertTrue(result.stderr)
-        return result.stdout
 
     def check_media(self, path, fps, tracks):
         data = probe(path)
@@ -151,7 +156,12 @@ class Exports(unittest.TestCase):
         target = folder / 'base_YT1080p.mp4'
         for create in (lambda: target.write_bytes(b'keep'), lambda: os.link(source, target),
                        lambda: target.symlink_to(source)):
-            create()
+            try:
+                create()
+            except OSError as exc:
+                if getattr(exc, 'winerror', None) == 1314:
+                    continue  # No Windows symlink privilege on this runner.
+                raise
             before = target.read_bytes()
             self.cli(MAIN, source, '--youtube', fail=True)
             self.assertEqual(target.read_bytes(), before)
@@ -187,12 +197,17 @@ class Exports(unittest.TestCase):
     def test_late_failure(self):
         # One real encoder succeeds while another fails. Neither should publish.
         folder = Path(tempfile.mkdtemp(dir=self.root))
-        shim = folder / 'ffmpeg'
-        shim.write_text('#!/bin/sh\ncase "$*" in *IG1080x1080*) exit 7;; esac\n'
-                        'exec "$REAL_FFMPEG" "$@"\n')
-        shim.chmod(0o700)
-        with patch.dict(os.environ, REAL_FFMPEG=shutil.which('ffmpeg'),
-                        PATH=str(folder) + os.pathsep + os.environ['PATH']):
-            self.cli(MAIN, 'silent.mp4', '--youtube', '--instagram', '--fps', '15',
-                     '-o', folder, fail=True)
-        self.assertEqual(list(folder.iterdir()), [shim])
+        main = runpy.run_path(str(ROOT / MAIN))['main']
+        real_run = subprocess.run
+
+        def fail_square(cmd, **kwargs):
+            if 'IG1080x1080' in cmd[-1]:
+                raise subprocess.CalledProcessError(7, cmd)
+            return real_run(cmd, **kwargs)
+
+        argv = [MAIN, str(self.root/'silent.mp4'), '--youtube', '--instagram',
+                '--fps', '15', '-o', str(folder)]
+        with patch.object(sys, 'argv', argv), patch.object(subprocess, 'run', fail_square):
+            with self.assertRaises(subprocess.CalledProcessError):
+                main(main.__globals__['parse_args']())
+        self.assertEqual(list(folder.iterdir()), [])
