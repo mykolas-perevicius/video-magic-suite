@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -31,8 +31,19 @@ jobs:
       - name: Install FFmpeg on macOS
         if: runner.os == 'macOS'
         run: |
-          brew install ffmpeg-full
-          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 3 -O "https://evermeet.cx/ffmpeg/$tool-9.1.zip"
+          done
+          shasum -a 256 -c <<'SUMS'
+          9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a  ffmpeg-9.1.zip
+          fe81b028c213d6387a5c6b315692b3ceddcd31eb6dae55bbcae257a862573918  ffprobe-9.1.zip
+          SUMS
+          mkdir media-tools
+          unzip -q ffmpeg-9.1.zip -d media-tools
+          unzip -q ffprobe-9.1.zip -d media-tools
+          chmod +x media-tools/ffmpeg media-tools/ffprobe
+          echo "$RUNNER_TEMP/media-tools" >> "$GITHUB_PATH"
       - name: Install FFmpeg on Windows
         if: runner.os == 'Windows'
         run: choco install ffmpeg-full -y --no-progress
