@@ -53,13 +53,16 @@ def smooth(samples):
     return result
 
 
-def track(inputs, crop, stage):
+def track(inputs, crop, stage, monitor=None):
     filters = f'crop=trunc(iw*{100-2*crop}/200)*2:ih,fps={RATE},scale={WIDTH}:{HEIGHT},format=gray'
     cmd = [*inputs, '-map', '0:V:0', '-vf', filters, '-f', 'rawvideo', '-']
     samples = []
     previous = None
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         while True:
+            if monitor and monitor.cancelled.is_set():
+                proc.kill()
+                raise ValueError('Cancelled')
             frame = proc.stdout.read(WIDTH * HEIGHT)
             if not frame:
                 break
@@ -82,6 +85,7 @@ def track(inputs, crop, stage):
             t = i / RATE
             x = f'({start:.7f}+({end-start:.7f})*clip((t-{t:.7f})*{RATE},0,1))'
             handle.write(f"{t:.7f} crop@focus x 'clip(iw*{x}-ow/2,0,iw-ow)';\n")
+    return {'positions': positions, 'rate': RATE, 'uncertain': not samples or bool(uncertain)}
 
 
 def framing(focus, width, height):
@@ -116,3 +120,14 @@ def contact_sheet(stage, name, frames):
         draw.text((x, 356), site, font=label, anchor='mm', fill='#f8fafc')
         draw.text((x, 382), f'{width} x {height}', font=small, anchor='mm', fill='#7adfd1')
     canvas.save(stage / name)
+
+
+def keyframes(points, stage):
+    """Use the same crop travel percentages as --focus, interpolated in time."""
+    if points[0][0] > 0:
+        points = [(0, points[0][1]), *points]
+    with (stage / 'motion.txt').open('w', encoding='ascii') as handle:
+        for i, (time, start) in enumerate(points):
+            end_time, end = points[i+1] if i+1 < len(points) else (time+1, start)
+            expression = f'{start}+({end-start})*clip((t-{time})/{end_time-time},0,1)'
+            handle.write(f"{time:.8f} crop@focus x '(iw-ow)*({expression})';\n")

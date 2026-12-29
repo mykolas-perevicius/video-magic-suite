@@ -35,7 +35,8 @@ def preset_path(directory, name):
     return directory / (name + '.json')
 
 
-def parse_with_presets(parser, formats):
+def parse_with_presets(parser, formats, argv=None):
+    argv = sys.argv[1:] if argv is None else argv
     options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     options.add_argument('--settings-dir', type=Path, default=Path.home()/'.videomagic')
     options.add_argument('--use-preset', metavar='NAME')
@@ -44,7 +45,7 @@ def parse_with_presets(parser, formats):
                        help='directory of JSON files (default ~/.videomagic)')
     group.add_argument('--use-preset', metavar='NAME', help='load saved settings')
     group.add_argument('--save-preset', metavar='NAME', help='save settings under a new name')
-    config, _ = options.parse_known_args()
+    config, _ = options.parse_known_args(argv)
     keys = ['crop', 'focus', 'preset', 'fps', 'parallel', 'max_size', 'quality', 'encoder',
             'interpolate', 'max', 'ultra', 'metrics', 'all_formats', *formats]
     if config.use_preset:
@@ -61,9 +62,9 @@ def parse_with_presets(parser, formats):
                     defaults.append(flag)
             else:
                 defaults.append(f'{flag}={value}')
-        args = parser.parse_args(defaults + sys.argv[1:])
+        args = parser.parse_args(defaults + argv)
     else:
-        args = parser.parse_args()
+        args = parser.parse_args(argv)
     args.preset_keys = keys
     return args
 

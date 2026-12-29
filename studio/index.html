@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoMagic · Local Studio</title>
+<link rel="icon" href="data:,"><link rel="stylesheet" href="/style.css"><script defer src="/app.js"></script>
+</head>
+<body>
+<header><div class="brand"><svg viewBox="0 0 32 32"><path d="M2 5h8l6 15 6-15h8L20 28h-8Z"/><path d="M14 5h5l-2.5 7Z"/></svg>VideoMagic</div>
+<span class="divider"></span><span>Studio</span><small class="private">● &nbsp; Local only</small>
+<button id="add">＋ Add clips</button><button id="folder">Add folder</button>
+<input id="files" type="file" accept="video/*" multiple hidden><input id="directory" type="file" webkitdirectory multiple hidden></header>
+<main>
+<div id="notice" role="alert" hidden></div>
+<section id="drop">
+<div class="dropIcon"><svg viewBox="0 0 64 64"><path d="M7 18q0-6 6-6h38q6 0 6 6v28q0 6-6 6H13q-6 0-6-6Z"/><path d="m27 23 14 9-14 9Z"/></svg></div>
+<h1>Drop a clip or folder here</h1>
+<p>Frame once, export for five platforms. Your files stay on this computer.</p>
+<button id="browse" class="primary">Choose clips</button>
+<small>MP4 &nbsp; MOV &nbsp; MKV &nbsp; WEBM &nbsp; AVI</small>
+</section>
+<div id="editor" hidden>
+<nav><h1 id="name"></h1><span id="spec"></span><select id="queue" aria-label="Selected clip"></select></nav>
+<div class="columns">
+<div class="workspace">
+<section class="panel player">
+<div id="screen"><img id="frame" draggable="false" alt="Selected video frame"><canvas id="overlay" aria-label="Drag the focus point"></canvas></div>
+<div class="scrub"><output id="clock"></output><input type="range" id="seek" min="0" step=".01" value="0" aria-label="Preview time"><output id="total"></output></div>
+<div class="tools"><label>Focus <select id="focus"><option value="50">Centre</option><option value="0">Left</option><option value="100">Right</option><option value="manual">Manual</option><option value="auto">Auto motion</option></select></label>
+<input type="range" id="position" min="0" max="100" value="50" aria-label="Focus percentage"><output id="percent">50%</output>
+<button id="point">◇ &nbsp;Set point</button></div>
+<div id="points"></div>
+</section>
+<div class="row"><h2>Platform crops</h2><button class="link" id="all">Select all</button></div>
+<div id="cards"></div>
+</div>
+<aside class="panel">
+<h2>Export settings</h2>
+<label for="preset">Preset</label><select id="preset"><option value="quality">Quality</option><option value="balanced" selected>Balanced</option><option value="fast">Fast</option></select>
+<div class="pair"><label>Frame rate<select id="fps"><option>15</option><option>24</option><option selected>30</option><option>60</option></select></label><label>Edge crop (%)<input id="crop" type="number" min="0" max="49" value="0"></label></div>
+<div class="pair"><label>Trim start (s)<input id="start" type="number" min="0" step=".01" value="0"></label><label>Trim end (s)<input id="end" type="number" min="0" step=".01"></label></div>
+<label>File limit (MB)<input id="size" type="number" min=".01" step=".01" placeholder="No limit"></label>
+<hr><div class="row"><h2>Captions</h2><button class="link" id="clear" hidden>Remove</button></div>
+<input type="file" id="captions" accept=".vtt,.srt" hidden>
+<button id="attach">＋ &nbsp; Add SRT or VTT</button>
+<select id="mode" aria-label="Caption mode" hidden><option value="burn">Burn into video</option><option value="track">Selectable track</option></select>
+<hr><label class="check"><input type="checkbox" checked id="check"> Check before posting</label>
+<p class="hint">Review length, size, black bars and audio after encoding.</p>
+<button id="export" class="primary"></button>
+<div id="busy" hidden><progress id="progress" max="100" value="0"></progress><button id="cancel">Cancel export</button></div>
+<div id="status" role="status"></div>
+</aside></div>
+</div>
+<section id="result" class="panel" hidden><div class="row"><h2>Before you post</h2><button id="back">Back to editor</button></div>
+<p class="hint">Audio and black bars use the first 30 seconds and the first audio track. These are editing tips, not guaranteed acceptance.</p>
+<div id="reports"></div></section>
+</main>
+</body></html>

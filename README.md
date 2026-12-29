@@ -6,6 +6,45 @@ subtitles, minterpolate for motion interpolation and zscale + tonemap for
 HDR. For preview and tests install Pillow with
 `python3 -m pip install "Pillow>=10.1"`.
 
+## Open the local editor
+
+```sh
+python3 studio.py
+```
+
+Open the full address printed in the terminal. It includes a fresh access
+key. Keep it private. The server binds only to 127.0.0.1. The page uses
+local assets and makes no requests to outside services. Press Ctrl+C to
+stop the server and remove temporary uploads. Keep enough disk space for
+a local copy of each clip and its exports.
+
+Drop clips or a folder, scrub the frame and drag the horizontal focus.
+Choose **Set point** to start a path, then scrub and drag again. The five
+thumbnails show framing. Click to toggle sizes. The same settings apply
+to every clip in the queue. Saved presets come from `~/.videomagic`.
+Progress uses FFmpeg timestamps. Cancel stops the active encode and the
+rest of the queue. Completed clips remain in new subfolders of `exports/`
+(or start with `-o DIR`). Refresh to start a fresh queue.
+
+## Captions and posting checks
+
+```sh
+python3 video-magic.py clip.mp4 --tiktok --focus-at 0 25 --focus-at 4 80 --captions words.vtt --caption-mode track --check
+```
+
+- Focus times are seconds from the start of the trim. Values represent
+  horizontal crop travel in percent, interpolated between points.
+- Supply plain UTF-8 SRT or VTT timed to the trimmed clip. No transcription
+  runs. `--captions` (also `--subtitles`) burns text by default. `track`
+  embeds switchable MP4 timed text. Both use format-specific inset areas.
+  Players can override track placement and sites may drop the track.
+  Styling is discarded and long cues are split into two-line pages.
+- `--check` inspects finished files. It checks duration and bytes, samples
+  up to 30 seconds for black bars and measures first-track loudness.
+  [platforms.json](platforms.json) records the upload routes, dates and
+  sources. Unconfirmed limits are marked. Inset areas, bar detection and
+  loudness are editing guidance. Upload rules can vary by account and app.
+
 ## From one recording to five posts
 
 ```sh
@@ -94,4 +133,8 @@ Its `auto` encoder uses CPU. The old unused `-OverlaysCsv` now reports an error.
 Run `python3 -m unittest discover -s tests -v` with Bash installed. Tests
 generate temporary clips, encode on CPU and inspect the outputs with
 ffprobe. The PowerShell smoke test runs when `pwsh` is available.
-GitHub Actions requires it on Linux, macOS and Windows.
+GitHub Actions requires it on Linux, macOS and Windows and also drives the
+page in Chromium, WebKit and Firefox. To repeat the browser checks, install
+`playwright==1.62.0`, run `python3 -m playwright install --with-deps`, then
+`python3 tests/browser_flow.py`. Each browser test compares its MP4 with
+a CLI export using SHA-256 on the same machine.
