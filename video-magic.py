@@ -14,14 +14,14 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from encoders import Processes, run_formats
 from fractions import Fraction
 from pathlib import Path
 
 import captions
 from posting import inspect_post
 from framing import contact_sheet, focus_value, framing, keyframes, track
-from settings import byte_limit, parse_with_presets, save_preset, seconds
+from settings import byte_limit, parse_with_presets, preset_path, save_preset, seconds
 
 FORMATS = {
     'youtube': ('YT1080p', 1920, 1080),
@@ -221,6 +221,22 @@ def encoding(args):
     return ['-c:v', 'libx264', '-preset', speed, '-crf', str(quality)]
 
 
+def audio_tracks(args, count):
+    """Keep original audio ordinals, including when an earlier decoder is missing."""
+    usable = []
+    for index in range(count):
+        cmd = inputs(args) + ['-map', f'0:a:{index}', '-frames:a', '1', '-f', 's16le', '-']
+        result = subprocess.run(cmd, capture_output=True)
+        if not result.returncode and result.stdout:
+            usable.append(index)
+            continue
+        message = f'Skipping audio track {index+1} (0:a:{index}): FFmpeg could not decode it.'
+        print(message, file=sys.stderr)
+        if getattr(args, 'monitor', None):
+            args.monitor.warn(message)
+    return usable
+
+
 def command(args, target, duration, tracks, extras):
     name, width, height = target
     seek = None
@@ -240,7 +256,7 @@ def command(args, target, duration, tracks, extras):
                       '-c:v', 'png', '-f', 'image2pipe', '-']
     audio = []
     if extras:
-        labels = ['[0:a:0]'] if tracks else ['[bed]']
+        labels = [f'[0:a:{tracks[0]}]'] if tracks else ['[bed]']
         if not tracks:
             graph.append(f'anullsrc=r=48000:cl=stereo:d={duration}[bed]')
         for i, (source, start, volume) in enumerate(extras, 2 if args.watermark else 1):
@@ -249,10 +265,13 @@ def command(args, target, duration, tracks, extras):
             graph.append(f'[{i}:a:0]volume={volume},adelay={round(start*1000)}:all=1{labels[-1]}')
         graph.append(''.join(labels) + f'amix=inputs={len(labels)}:duration=longest:normalize=0[mix]')
         audio.append('[mix]')
-    audio.extend(f'[0:a:{i}]' for i in range(int(bool(extras)), tracks))
+    audio.extend(f'[0:a:{i}]' for i in tracks[int(bool(extras)):])
     maps = ['-map', video]
     for i, source in enumerate(audio):
-        graph.append(f'{source}atrim=duration={duration},loudnorm=I=-16:TP=-1.5:LRA=11[a{i}]')
+        # loudnorm can leave a gap before its final output buffer. Re-clock
+        # from actual sample counts, preserving both start offset and tail.
+        graph.append(f'{source}atrim=duration={duration},loudnorm=I=-16:TP=-1.5:LRA=11,'
+                     f'asetpts=N/SR/TB+STARTPTS[a{i}]')
         maps.extend(['-map', f'[a{i}]'])
     if args.subtitles and args.caption_mode == 'track':
         stream = 1 + int(bool(args.watermark)) + len(extras)
@@ -285,7 +304,7 @@ def encode(args, stage, cmd, duration, tracks):
         elif getattr(args, 'monitor', None):
             args.monitor.encode(command_line, stage, duration, cmd[-1])
         else:
-            subprocess.run(command_line, cwd=stage, check=True)
+            args.processes.check(command_line, stage)
 
     if not args.max_size or args.preview:
         run(cmd)
@@ -345,7 +364,8 @@ def export(args, batch=False, monitor=None):
     if args.focus_at and args.focus_at[-1][0] > duration + .001:
         raise ValueError('Focus point falls after the end of the trim.')
     extras = list(mixes(args))
-    expected = max(tracks, int(bool(extras)))
+    tracks = list(range(tracks)) if args.preview or args.dry_run else audio_tracks(args, tracks)
+    expected = max(len(tracks), int(bool(extras)))
     destination = (args.output_dir or args.input.parent).absolute()
     jobs = list(targets(args))
     commands = [command(args, job, duration, tracks, extras) for job in jobs]
@@ -380,6 +400,16 @@ def export(args, batch=False, monitor=None):
 
     stage = Path(tempfile.mkdtemp(dir=destination, prefix='.videomagic-'))
     try:
+        # Exercise the publication primitive with private disposable files.
+        test = stage / 'link-source'
+        test.touch()
+        try:
+            os.link(test, stage / 'link-target')
+        except OSError as exc:
+            raise OSError(f'Cannot create hard links in {destination}. Choose a different '
+                          f'output drive with -o before encoding. {exc}') from exc
+        (stage / 'link-target').unlink()
+        test.unlink()
         if args.subtitles:
             captions.normalize(args.subtitles, stage / 'caption.srt', duration)
         start = time.monotonic()
@@ -394,11 +424,9 @@ def export(args, batch=False, monitor=None):
             frames = [(sites[w, h], w, h, cmd) for (_, w, h), cmd in zip(jobs, commands)]
             contact_sheet(stage, names[0], frames)
         else:
-            with ThreadPoolExecutor(max_workers=args.parallel) as pool:
-                futures = [pool.submit(encode, args, stage, cmd, duration, expected)
-                           for cmd in commands]
-                for future in futures:
-                    future.result()
+            args.processes = monitor.processes if monitor else Processes()
+            run_formats(commands, args.parallel, args.processes,
+                        lambda cmd: encode(args, stage, cmd, duration, expected))
             for job in jobs:
                 path = stage / job[0]
                 if args.caption_mode == 'track':
@@ -449,9 +477,13 @@ ERRORS = (OSError, ValueError, csv.Error, subprocess.CalledProcessError)
 
 def main(args):
     if args.save_preset and not args.dry_run:
-        save_preset(args)
+        path = preset_path(args.settings_dir, args.save_preset)
+        if os.path.lexists(path):
+            raise FileExistsError(f'Preset already exists: {path}')
     if not args.input.is_dir():
         export(args)
+        if args.save_preset and not args.dry_run:
+            save_preset(args)
         return
     root = args.output_dir or args.input / 'exports'
     suffixes = {'.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.mts', '.m2ts'}
@@ -474,10 +506,15 @@ def main(args):
     print(f"{done} {'planned' if args.dry_run else 'finished'}, {skipped} skipped, {failed} failed")
     if failed:
         sys.exit(1)
+    if (done or skipped) and args.save_preset and not args.dry_run:
+        save_preset(args)
 
 
 if __name__ == '__main__':
     try:
         main(parse_args())
+    except KeyboardInterrupt:
+        print('Export cancelled.', file=sys.stderr)
+        sys.exit(130)
     except ERRORS as exc:
         sys.exit(f'VideoMagic failed: {exc}')

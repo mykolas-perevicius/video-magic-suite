@@ -14,7 +14,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+from encoders import Processes
 from posting import RULES
+from settings import byte_limit
 
 ROOT = Path(__file__).resolve().parent
 engine = runpy.run_path(str(ROOT / 'video-magic.py'))
@@ -88,32 +90,20 @@ class Job:
         self.args = args
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
-        self.processes = set()
+        self.processes = Processes()
         self.times = {}
         self.total = len(list(engine['targets'](args)))
-        self.state = dict(status='running', percent=0, reports=[], message='Preparing clip')
+        self.state = dict(status='running', percent=0, reports=[], warnings=[], message='Preparing clip')
 
     def cancel(self):
         with self.lock:
             if self.state['status'] != 'running':
                 return
             self.cancelled.set()
-            for process in self.processes:
-                if process.poll() is None:
-                    process.kill()
+            self.processes.stop()
 
-    def process(self, cmd, callback, **kwargs):
-        with self.lock:
-            if self.cancelled.is_set():
-                raise ValueError('Cancelled')
-            process = subprocess.Popen(cmd, **kwargs)
-            self.processes.add(process)
-        try:
-            with process:
-                return callback(process)
-        finally:
-            with self.lock:
-                self.processes.discard(process)
+    def warn(self, message):
+        self.state['warnings'].append(message)
 
     def encode(self, cmd, stage, duration, name):
         step = int(cmd[cmd.index('-pass')+1]) if '-pass' in cmd else 1
@@ -135,7 +125,7 @@ class Job:
                 raise ValueError(reason or 'FFmpeg failed. Check the source file.')
 
         with tempfile.TemporaryFile() as errors:
-            self.process([cmd[0], '-progress', 'pipe:1', '-stats_period', '0.15', *cmd[1:]],
+            self.processes.run([cmd[0], '-progress', 'pipe:1', '-stats_period', '0.15', *cmd[1:]],
                          read, cwd=stage, stdout=subprocess.PIPE, stderr=errors)
 
     def analyze(self, cmd, **kwargs):
@@ -147,7 +137,7 @@ class Job:
                 raise ValueError('Could not check audio and framing.')
             return subprocess.CompletedProcess(cmd, 0, out, err)
 
-        return self.process(cmd, read, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        return self.processes.run(cmd, read, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def report(self, report):
         self.state['reports'].append(report)
@@ -219,6 +209,8 @@ class Studio(ThreadingHTTPServer):
                 keys = ['crop', 'focus', 'preset', 'fps', 'max_size', 'all_formats', *FORMATS,
                         'max', 'ultra', 'metrics', 'interpolate', 'quality', 'encoder', 'parallel']
                 if isinstance(value, dict):
+                    if 'max_size' in value:
+                        value['max_size'] = byte_limit(str(value['max_size']))
                     presets[path.stem] = {k: value[k] for k in keys if k in value}
             except (OSError, ValueError):
                 continue
@@ -226,6 +218,10 @@ class Studio(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # StreamRequestHandler applies this before even the first request line.
+    # Uploads get a longer timeout only after authentication.
+    timeout = 2
+
     def log_message(self, *args):
         pass
 

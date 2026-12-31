@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-26-intel]
+        os: [ubuntu-latest, ubuntu-24.04, windows-latest, macos-26-intel]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -70,3 +70,48 @@ jobs:
         env:
           PYTHONUTF8: '1'
         run: python tests/browser_flow.py
+
+  # Keep the older encoders isolated from real uploads. Only test generated
+  # PCM and colour sources here. The three main jobs exercise current builds.
+  audio-history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['4.4.1', '5.1.1', '7.0.2']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and verify archived FFmpeg and ffprobe
+        env:
+          VERSION: ${{ matrix.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir tools
+          if [[ "$VERSION" == 7.0.2 ]]; then
+            # This release tag actually contains FFmpeg 7.0.2 on Linux.
+            for tool in ffmpeg ffprobe; do
+              curl -fsSL --retry 3 "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$tool-linux-x64.gz" | gzip -dc > "tools/$tool"
+            done
+            sha256sum -c <<'SUMS'
+          e7e7fb30477f717e6f55f9180a70386c62677ef8a4d4d1a5d948f4098aa3eb99  tools/ffmpeg
+          4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d  tools/ffprobe
+          SUMS
+          else
+            case "$VERSION" in
+              4.4.1) digest=c6e62ae25279046b394764afa6983a4a6f9998fe0fad7e3f6e3212fbd3374e34 ;;
+              5.1.1) digest=2d848c37f7f276be0262d9123a84fbfe72bb159921ffcce3bd7106f143d29f42 ;;
+            esac
+            curl -fsSL --retry 3 "https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-$VERSION-amd64-static.tar.xz" -o archive
+            echo "$digest  archive" | sha256sum -c -
+            tar -xJf archive -C tools --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+          fi
+          chmod +x tools/ffmpeg tools/ffprobe
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Sweep awkward lengths at 30 and 60 fps
+        run: python -m unittest discover -s tests -p test_audio_sweep.py -v

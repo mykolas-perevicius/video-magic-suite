@@ -26,7 +26,9 @@ def display(ms):
 def normalize(source, target, duration):
     if source.suffix.lower() not in ('.srt', '.vtt') or source.stat().st_size > 4_000_000:
         raise ValueError('Choose an SRT or VTT file under 4 MB.')
-    blocks = re.split(r'\n[ \t]*\n+', source.read_text(encoding='utf-8-sig').strip())
+    # A whitespace-only WebVTT payload line is not an empty line.
+    separator = r'\n{2,}' if source.suffix.lower() == '.vtt' else r'\n[ \t]*\n+'
+    blocks = re.split(separator, source.read_text(encoding='utf-8-sig').strip())
     cues = []
     for block in blocks:
         lines = block.splitlines()

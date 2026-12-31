@@ -110,7 +110,23 @@ $('add').onclick = $('browse').onclick = () => $('files').click();
 $('folder').onclick = () => $('directory').click();
 $('queue').onchange = () => select(clips.find(item => item.id === $('queue').value)).catch(notice);
 
+function currentEdit() {
+  return {start: +$('start').value, end: +$('end').value, seek: +$('seek').value,
+          position, points, auto, focus: $('focus').value, caption, mode: $('mode').value};
+}
+
+function editFor(item) {
+  if (clip === item) return currentEdit();
+  return item.edit || {start: 0, end: item.duration, seek: item.duration/2,
+                       position: 50, points: [], auto: false, focus: '50', mode: 'burn'};
+}
+
 async function select(item) {
+  if (clip) clip.edit = currentEdit();
+  const edit = editFor(item);
+  clearTimeout(timer);
+  motionRevision++;
+  motion = null;
   clip = item;
   $('drop').hidden = true;
   $('editor').hidden = false;
@@ -119,13 +135,18 @@ async function select(item) {
     clip.audio ? clip.audio + ' audio' : 'Silent'].join('  ·  ');
   $('seek').max = clip.duration;
   $('total').textContent = clock(clip.duration);
-  $('seek').value = clip.duration / 2;
-  $('start').value = 0;
-  $('end').value = clip.duration;
-  points = [];
+  $('seek').value = edit.seek;
+  $('start').value = edit.start;
+  $('end').value = edit.end;
+  $('focus').value = edit.focus;
+  ({position, points, auto, caption} = edit);
+  $('mode').value = edit.mode;
+  $('captions').value = '';
+  $('attach').textContent = caption?.name || '＋  Add SRT or VTT';
+  $('clear').hidden = $('mode').hidden = !caption;
   drawPoints();
   await loadFrame();
-  if (auto) updateMotion();
+  if (auto && clip === item) updateMotion();
 }
 async function loadFrame() {
   const n = ++revision, time = +$('seek').value;
@@ -291,7 +312,10 @@ $('captions').onchange = async () => {
   if (!file) return;
   pending++; refresh();
   try {
-    caption = await api('caption', {}, file);
+    const owner = clip;
+    const uploaded = await api('caption', {}, file);
+    if (owner !== clip) { owner.edit.caption = uploaded; return; }
+    caption = uploaded;
     $('attach').textContent = caption.name;
     $('clear').hidden = $('mode').hidden = false;
   } catch(err) { notice(err); }
@@ -304,15 +328,14 @@ $('clear').onclick = () => {
   $('clear').hidden = $('mode').hidden = true;
 };
 function settings(item) {
-  const start = +$('start').value;
-  const end = +$('end').value === clip.duration ? item.duration : +$('end').value;
+  const {start, end, points, auto, position, caption, mode} = editFor(item);
   if (!(end > start && end <= item.duration)) throw Error('Trim must end after the start and inside this clip.');
   if (points.some(([t]) => t < start || t > end)) throw Error('Move or remove focus points outside the trim.');
   const saved = $('preset').value.startsWith('saved:') ? $('preset').value.slice(6) : null;
   return {id:item.id, preset:speed, saved, sites:selected(), fps:+$('fps').value, crop:+$('crop').value,
     trim:start || end!==item.duration ? [start,end] : null, size:+$('size').value,
     focus:auto ? 'auto' : position, points:points.map(([t,x])=>[+(t-start).toFixed(6),x]),
-    caption:caption?.id, mode:$('mode').value, check:$('check').checked};
+    caption:caption?.id, mode, check:$('check').checked};
 }
 function report(item, r) {
   const article = document.createElement('article');
@@ -354,7 +377,7 @@ $('export').onclick = async () => {
           status(item.name + ' · ' + result.percent + '%\n' + result.message);
           if (result.status === 'done') {
             result.reports.forEach(r => report(item,r));
-            done.push(result.message); break;
+            done.push([result.message, ...result.warnings].join('\n')); break;
           }
           if (result.status === 'failed') throw Error(result.message);
           if (result.status === 'cancelled') break;

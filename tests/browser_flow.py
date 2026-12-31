@@ -8,6 +8,7 @@ import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import urlsplit
+from unittest.mock import patch
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -88,6 +89,19 @@ def check(engine, folder, source):
             page.locator('#directory').set_input_files(inbox)
             expect(page.locator('#queue option')).to_have_count(3)
             expect(page.locator('#export')).to_contain_text('3 clips')
+            page.locator('#preset').select_option('saved:limit')
+            size = page.locator('#size').input_value()
+            page.locator('#start').fill('0.06')
+            page.locator('#end').fill('0.32')
+            page.locator('#point').click()
+            page.locator('#queue').select_option(index=1)
+            page.locator('#start').fill('0.1')
+            page.locator('#queue').select_option(index=0)
+            restored = (page.locator('#start').input_value(), page.locator('#end').input_value(),
+                        page.locator('#points button').count())
+            print(engine.name, 'saved MB', repr(size), 'restored trim/points', restored, flush=True)
+            assert size == '25', size
+            assert restored == ('0.06', '0.32', 1), restored
             assert not errors and not outside, (errors, outside)
             print(engine.name, 'PASS: offline, captions, trim, SHA-256, drag, keyframes, error, cancel, auto focus and folder', flush=True)
         except Exception:
@@ -137,4 +151,7 @@ if __name__ == '__main__':
             for name in sys.argv[1:] or ('chromium', 'webkit', 'firefox'):
                 folder = source / name
                 folder.mkdir()
-                check(getattr(pw, name), folder, source)
+                with patch.object(Path, 'home', return_value=folder):
+                    (folder/'.videomagic').mkdir()
+                    (folder/'.videomagic'/'limit.json').write_text('{"max_size":"25000000B"}')
+                    check(getattr(pw, name), folder, source)

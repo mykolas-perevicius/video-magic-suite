@@ -200,16 +200,16 @@ class Exports(CliTests):
         # One real encoder succeeds while another fails. Neither should publish.
         folder = Path(tempfile.mkdtemp(dir=self.root))
         module = runpy.run_path(str(ROOT / MAIN))
-        real_run = subprocess.run
+        real_popen = subprocess.Popen
 
         def fail_square(cmd, **kwargs):
             if cmd[0] == 'ffmpeg' and 'IG1080x1080' in cmd[-1]:
                 raise subprocess.CalledProcessError(7, cmd)
-            return real_run(cmd, **kwargs)
+            return real_popen(cmd, **kwargs)
 
         argv = [MAIN, str(self.root/'silent.mp4'), '--youtube', '--instagram',
                 '--fps', '15', '-o', str(folder)]
-        with patch.object(sys, 'argv', argv), patch.object(subprocess, 'run', fail_square):
+        with patch.object(sys, 'argv', argv), patch.object(subprocess, 'Popen', fail_square):
             with self.assertRaises(subprocess.CalledProcessError):
                 module['main'](module['parse_args']())
         self.assertEqual(list(folder.iterdir()), [])
