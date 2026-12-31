@@ -103,13 +103,25 @@ jobs:
           4f231a1960d83e403d08f7971e271707bec278a9ae18e21b8b5b03186668450d  tools/ffprobe
           SUMS
           else
-            case "$VERSION" in
-              4.4.1) digest=c6e62ae25279046b394764afa6983a4a6f9998fe0fad7e3f6e3212fbd3374e34 ;;
-              5.1.1) digest=2d848c37f7f276be0262d9123a84fbfe72bb159921ffcce3bd7106f143d29f42 ;;
-            esac
-            curl -fsSL --retry 3 "https://johnvansickle.com/ffmpeg/old-releases/ffmpeg-$VERSION-amd64-static.tar.xz" -o archive
-            echo "$digest  archive" | sha256sum -c -
-            tar -xJf archive -C tools --strip-components=1 --wildcards '*/ffmpeg' '*/ffprobe'
+            # The upstream archive host occasionally returns a non-archive.
+            # These mirrors contain byte-identical static binaries.
+            release="$VERSION"
+            if [[ "$VERSION" == 5.1.1 ]]; then release=5.1; fi
+            for tool in ffmpeg ffprobe; do
+              curl -fsSL --retry 3 "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v$release/$tool-$release-linux-64.zip" -o "$tool.zip"
+            done
+            if [[ "$VERSION" == 4.4.1 ]]; then
+              sha256sum -c <<'SUMS'
+          4348301b0d5e18174925e2022da1823aebbdb07282bbe9adb64b2485e1ef2df7  ffmpeg.zip
+          4f4e1908060233b11feeb854135c603ccb29077931ff2567a4741b90897ef808  ffprobe.zip
+          SUMS
+            else
+              sha256sum -c <<'SUMS'
+          95006e86821afd6559d9d3dffbc7c9b8427eb746ea2001ef619f23539721423a  ffmpeg.zip
+          d5773a671733aad288215556a2f27a44f8603ab688ac4988b3900de57b8f33d1  ffprobe.zip
+          SUMS
+            fi
+            for tool in ffmpeg ffprobe; do unzip -p "$tool.zip" "$tool" > "tools/$tool"; done
           fi
           chmod +x tools/ffmpeg tools/ffprobe
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
