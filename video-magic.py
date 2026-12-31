@@ -1,690 +1,543 @@
 #!/usr/bin/env python3
-"""
-VideoMagic Pro - Ultimate Video Processing Suite
-Combines features from arc_magic.sh, gamecut.py, one-video-matrix.ps1, and ArcMagicPro.ps1
-
-Features:
-- Smart crop-first pipeline for efficiency
-- Hardware acceleration (NVENC/QSV/AMF/x264)
-- Multi-format exports (YouTube/TikTok/Instagram)
-- Audio mixing (SFX, music, voice priority)
-- Text overlays and watermarks
-- Interactive and CLI modes
-- Progress monitoring
-- Parallel rendering
-"""
+"""Crop, enhance and publish MP4 exports without replacing existing files."""
 
 import argparse
+import copy
+import csv
+import hashlib
 import json
+import math
 import os
-import platform
-import re
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
-from datetime import datetime
-from enum import Enum
+from encoders import Processes, run_formats
+from fractions import Fraction
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
 
-# Try to import optional interactive dependencies
-try:
-    from rich import print as rprint
-    from rich.console import Console
-    from rich.panel import Panel
-    from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
-    from rich.table import Table
-    RICH_AVAILABLE = True
-    console = Console()
-except ImportError:
-    RICH_AVAILABLE = False
-    console = None
-    rprint = print
-
-# Constants
-VERSION = "1.0.0"
-DEFAULT_CROP_PERCENT = 8  # 8% cinematic crop
-YOUTUBE_BITRATE = "12M"
-YOUTUBE_MAX_BITRATE = "15M"
-
-# Word lists for unique IDs
-ADJECTIVES = ['Swift', 'Rapid', 'Ultra', 'Mega', 'Epic', 'Prime', 'Alpha', 'Omega',
-              'Nexus', 'Vertex', 'Quantum', 'Cyber', 'Neon', 'Turbo', 'Hyper', 'Max']
-NOUNS = ['Strike', 'Blast', 'Rush', 'Wave', 'Storm', 'Flash', 'Pulse', 'Core',
-         'Edge', 'Peak', 'Apex', 'Zenith', 'Phoenix', 'Titan', 'Vortex', 'Matrix']
-
-
-class Encoder(Enum):
-    NVENC = "h264_nvenc"
-    QSV = "h264_qsv"
-    AMF = "h264_amf"
-    X264 = "libx264"
-
-
-class AspectRatio(Enum):
-    YOUTUBE_16_9 = "16:9"
-    TIKTOK_9_16 = "9:16"
-    INSTAGRAM_1_1 = "1:1"
-    INSTAGRAM_4_5 = "4:5"
-    CINEMATIC_21_9 = "21:9"
-
-
-@dataclass
-class VideoInfo:
-    """Video file information"""
-    width: int
-    height: int
-    duration: float
-    fps: str
-    bitrate: Optional[int]
-    codec: str
-    has_audio: bool
-    audio_codec: Optional[str]
-    file_size: int
-
-
-@dataclass
-class ProcessingConfig:
-    """Configuration for video processing"""
-    input_file: Path
-    output_dir: Path
-    crop_percent: int = 8
-    preset: str = "quality"
-    target_fps: int = 60
-    enable_intro: bool = False
-    enable_sfx: bool = False
-    enable_outro: bool = False
-    aspect_ratios: List[AspectRatio] = field(default_factory=list)
-    watermark: Optional[Path] = None
-    subtitles: Optional[Path] = None
-    sfx_csv: Optional[Path] = None
-    music_csv: Optional[Path] = None
-    max_parallel: int = 2
-    keep_intermediates: bool = False
-
-
-class HardwareDetector:
-    """Detect available hardware encoders"""
-
-    @staticmethod
-    def detect_encoders() -> Dict[str, bool]:
-        """Check which hardware encoders are available"""
-        available = {
-            'h264_nvenc': False,
-            'hevc_nvenc': False,
-            'h264_qsv': False,
-            'h264_amf': False,
-            'libx264': True,  # Always available
-        }
-
-        try:
-            result = subprocess.run(
-                ['ffmpeg', '-hide_banner', '-encoders'],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            encoders_output = result.stdout
-
-            for encoder in available.keys():
-                if encoder in encoders_output:
-                    available[encoder] = True
-
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
-
-        return available
-
-    @staticmethod
-    def select_best_encoder(available: Dict[str, bool]) -> Encoder:
-        """Select the best available encoder"""
-        # Priority order
-        if available.get('h264_nvenc'):
-            return Encoder.NVENC
-        elif available.get('h264_qsv'):
-            return Encoder.QSV
-        elif available.get('h264_amf'):
-            return Encoder.AMF
-        else:
-            return Encoder.X264
-
-    @staticmethod
-    def get_cpu_count() -> int:
-        """Get number of CPU cores"""
-        return os.cpu_count() or 4
-
-
-class VideoAnalyzer:
-    """Analyze video files using ffprobe"""
-
-    @staticmethod
-    def get_video_info(file_path: Path) -> VideoInfo:
-        """Get detailed video information"""
-        cmd = [
-            'ffprobe',
-            '-v', 'quiet',
-            '-print_format', 'json',
-            '-show_format',
-            '-show_streams',
-            str(file_path)
-        ]
-
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-            data = json.loads(result.stdout)
-        except (subprocess.CalledProcessError, json.JSONDecodeError) as e:
-            raise RuntimeError(f"Failed to analyze video: {e}")
-
-        video_stream = next((s for s in data['streams'] if s['codec_type'] == 'video'), None)
-        audio_stream = next((s for s in data['streams'] if s['codec_type'] == 'audio'), None)
-
-        if not video_stream:
-            raise RuntimeError("No video stream found")
-
-        return VideoInfo(
-            width=int(video_stream['width']),
-            height=int(video_stream['height']),
-            duration=float(data['format']['duration']),
-            fps=video_stream.get('r_frame_rate', '60/1'),
-            bitrate=int(data['format'].get('bit_rate', 0)),
-            codec=video_stream['codec_name'],
-            has_audio=audio_stream is not None,
-            audio_codec=audio_stream['codec_name'] if audio_stream else None,
-            file_size=int(data['format']['size'])
-        )
-
-
-class FilterBuilder:
-    """Build FFmpeg filter chains"""
-
-    @staticmethod
-    def build_crop_filter(width: int, height: int, crop_percent: int) -> str:
-        """Build center crop filter (removes edges, keeps center)"""
-        keep_fraction = (100 - crop_percent * 2) / 100
-        crop_width = int(width * keep_fraction)
-        crop_height = height
-        crop_x = (width - crop_width) // 2
-
-        # Ensure even dimensions
-        crop_width = (crop_width // 2) * 2
-
-        return f"crop={crop_width}:{crop_height}:{crop_x}:0"
-
-    @staticmethod
-    def build_aspect_crop(ratio: AspectRatio) -> str:
-        """Build aspect ratio crop filter"""
-        ratio_map = {
-            AspectRatio.YOUTUBE_16_9: (16, 9),
-            AspectRatio.TIKTOK_9_16: (9, 16),
-            AspectRatio.INSTAGRAM_1_1: (1, 1),
-            AspectRatio.INSTAGRAM_4_5: (4, 5),
-            AspectRatio.CINEMATIC_21_9: (21, 9),
-        }
-
-        rw, rh = ratio_map[ratio]
-
-        return (
-            f"crop=w='if(gte(iw/ih,{rw}/{rh}),ih*{rw}/{rh},iw)':"
-            f"h='if(gte(iw/ih,{rw}/{rh}),ih,iw*{rh}/{rw})':"
-            f"x='if(gte(iw/ih,{rw}/{rh}),(iw-ih*{rw}/{rh})/2,0)':"
-            f"y='if(gte(iw/ih,{rw}/{rh}),0,(ih-iw*{rh}/{rw})/2)'"
-        )
-
-    @staticmethod
-    def build_scale_filter(width: Optional[int] = None, height: Optional[int] = None) -> str:
-        """Build scaling filter with high quality"""
-        if width and height:
-            return f"scale={width}:{height}:flags=lanczos,setsar=1:1"
-        elif height:
-            return f"scale=-2:{height}:flags=lanczos,setsar=1:1"
-        elif width:
-            return f"scale={width}:-2:flags=lanczos,setsar=1:1"
-        return "setsar=1:1"
-
-    @staticmethod
-    def build_sharpening_filter() -> str:
-        """Build subtle sharpening filter for YouTube"""
-        return "unsharp=5:5:0.5:5:5:0.2"
-
-    @staticmethod
-    def build_loudnorm_filter(target_i: float = -16.0) -> str:
-        """Build audio loudness normalization filter"""
-        return f"loudnorm=I={target_i}:TP=-1.5:LRA=11"
-
-
-class VideoProcessor:
-    """Main video processing engine"""
-
-    def __init__(self, config: ProcessingConfig):
-        self.config = config
-        self.encoder = None
-        self.video_info = None
-        self.temp_dir = Path(f"/tmp/videoma gic_{uuid.uuid4().hex[:8]}")
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
-
-    def __del__(self):
-        """Cleanup temp directory"""
-        if hasattr(self, 'temp_dir') and not self.config.keep_intermediates:
-            shutil.rmtree(self.temp_dir, ignore_errors=True)
-
-    def detect_hardware(self) -> Encoder:
-        """Detect and select best encoder"""
-        available = HardwareDetector.detect_encoders()
-        encoder = HardwareDetector.select_best_encoder(available)
-
-        if RICH_AVAILABLE:
-            if encoder == Encoder.NVENC:
-                console.print("[green]✓ NVIDIA NVENC enabled[/green]")
-            elif encoder == Encoder.X264:
-                console.print("[yellow]⚠ Using CPU encoding (no GPU detected)[/yellow]")
-            else:
-                console.print(f"[green]✓ Using {encoder.value}[/green]")
-        else:
-            print(f"Encoder: {encoder.value}")
-
-        return encoder
-
-    def analyze_input(self) -> VideoInfo:
-        """Analyze input video"""
-        if RICH_AVAILABLE:
-            console.print(f"[cyan]Analyzing: {self.config.input_file.name}[/cyan]")
-
-        info = VideoAnalyzer.get_video_info(self.config.input_file)
-
-        if RICH_AVAILABLE:
-            console.print(f"[cyan]  Dimensions: {info.width}x{info.height}[/cyan]")
-            console.print(f"[cyan]  Duration: {info.duration:.1f}s @ {info.fps} fps[/cyan]")
-            console.print(f"[cyan]  Size: {info.file_size / 1024 / 1024:.1f} MB[/cyan]")
-
-        return info
-
-    def get_encoder_args(self, encoder: Encoder, preset: str) -> List[str]:
-        """Get encoder-specific arguments"""
-        cpu_count = HardwareDetector.get_cpu_count()
-        threads = max(1, cpu_count * 3 // 4)
-
-        if encoder == Encoder.NVENC:
-            return [
-                '-c:v', 'h264_nvenc',
-                '-preset', 'p4',
-                '-profile:v', 'high',
-                '-rc', 'vbr_hq',
-                '-cq', '19',
-                '-b:v', YOUTUBE_BITRATE,
-                '-maxrate', YOUTUBE_MAX_BITRATE,
-                '-bufsize', '24M',
-                '-pix_fmt', 'yuv420p',
-                '-g', '120',
-                '-bf', '2',
-                '-threads', str(threads)
-            ]
-        elif encoder == Encoder.X264:
-            crf = '18' if preset == 'quality' else '20' if preset == 'balanced' else '23'
-            preset_name = 'slow' if preset == 'quality' else 'medium' if preset == 'balanced' else 'fast'
-
-            return [
-                '-c:v', 'libx264',
-                '-preset', preset_name,
-                '-crf', crf,
-                '-pix_fmt', 'yuv420p',
-                '-g', '120',
-                '-bf', '2',
-                '-threads', str(threads),
-                '-maxrate', YOUTUBE_MAX_BITRATE,
-                '-bufsize', '24M'
-            ]
-        else:
-            # QSV or AMF
-            return [
-                '-c:v', encoder.value,
-                '-preset', 'slower',
-                '-global_quality', '20',
-                '-pix_fmt', 'yuv420p'
-            ]
-
-    def build_base_pipeline(self) -> Tuple[Path, List[str]]:
-        """Build base processing pipeline (crop + enhance)"""
-        output = self.temp_dir / "base.mp4"
-
-        # Build filter chain
-        filters = []
-
-        # 1. Crop to remove HUD
-        crop = FilterBuilder.build_crop_filter(
-            self.video_info.width,
-            self.video_info.height,
-            self.config.crop_percent
-        )
-        filters.append(crop)
-
-        # 2. Scale to target resolution
-        filters.append(FilterBuilder.build_scale_filter(height=1080))
-
-        # 3. Sharpening
-        filters.append(FilterBuilder.build_sharpening_filter())
-
-        # 4. Format
-        filters.append("format=yuv420p")
-
-        # 5. FPS if needed
-        if self.config.target_fps:
-            filters.append(f"fps={self.config.target_fps}")
-
-        filter_string = ','.join(filters)
-
-        # Build command
-        cmd = [
-            'ffmpeg', '-y',
-            '-hide_banner', '-loglevel', 'warning', '-stats',
-            '-i', str(self.config.input_file),
-            '-vf', filter_string
-        ]
-
-        # Add encoder args
-        cmd.extend(self.get_encoder_args(self.encoder, self.config.preset))
-
-        # Audio
-        if self.video_info.has_audio:
-            cmd.extend([
-                '-af', FilterBuilder.build_loudnorm_filter(),
-                '-c:a', 'aac',
-                '-b:a', '192k',
-                '-ar', '48000'
-            ])
-
-        cmd.extend(['-movflags', '+faststart', str(output)])
-
-        return output, cmd
-
-    def build_aspect_export(self, base_file: Path, ratio: AspectRatio) -> Tuple[Path, List[str]]:
-        """Build aspect ratio export command"""
-        suffix_map = {
-            AspectRatio.YOUTUBE_16_9: "YT1080p",
-            AspectRatio.TIKTOK_9_16: "TT1080x1920",
-            AspectRatio.INSTAGRAM_1_1: "IG1080x1080",
-            AspectRatio.INSTAGRAM_4_5: "REELS1080x1350",
-            AspectRatio.CINEMATIC_21_9: "CIN3840x1600",
-        }
-
-        size_map = {
-            AspectRatio.YOUTUBE_16_9: (None, 1080),
-            AspectRatio.TIKTOK_9_16: (1080, 1920),
-            AspectRatio.INSTAGRAM_1_1: (1080, 1080),
-            AspectRatio.INSTAGRAM_4_5: (1080, 1350),
-            AspectRatio.CINEMATIC_21_9: (3840, 1600),
-        }
-
-        output = self.config.output_dir / f"{self.config.input_file.stem}_{suffix_map[ratio]}.mp4"
-
-        # Build filter
-        filters = []
-        filters.append(FilterBuilder.build_aspect_crop(ratio))
-
-        width, height = size_map[ratio]
-        filters.append(FilterBuilder.build_scale_filter(width, height))
-
-        filter_string = ','.join(filters)
-
-        cmd = [
-            'ffmpeg', '-y',
-            '-hide_banner', '-loglevel', 'warning', '-stats',
-            '-i', str(base_file),
-            '-vf', filter_string
-        ]
-
-        cmd.extend(self.get_encoder_args(self.encoder, self.config.preset))
-
-        if self.video_info.has_audio:
-            cmd.extend([
-                '-af', FilterBuilder.build_loudnorm_filter(),
-                '-c:a', 'aac',
-                '-b:a', '192k'
-            ])
-
-        cmd.extend(['-movflags', '+faststart', str(output)])
-
-        return output, cmd
-
-    def run_command(self, cmd: List[str], label: str) -> bool:
-        """Run FFmpeg command with monitoring"""
-        if RICH_AVAILABLE:
-            console.print(f"\n[bold green]▶ {label}[/bold green]")
-            console.print(f"[dim]{' '.join(shlex.quote(str(x)) for x in cmd)}[/dim]")
-        else:
-            print(f"\n▶ {label}")
-            print(' '.join(shlex.quote(str(x)) for x in cmd))
-
-        try:
-            subprocess.run(cmd, check=True)
-            return True
-        except subprocess.CalledProcessError as e:
-            if RICH_AVAILABLE:
-                console.print(f"[red]✗ Failed with exit code {e.returncode}[/red]")
-            else:
-                print(f"✗ Failed with exit code {e.returncode}")
-            return False
-
-    def process(self) -> List[Path]:
-        """Main processing pipeline"""
-        outputs = []
-
-        # Detect hardware
-        self.encoder = self.detect_hardware()
-
-        # Analyze input
-        self.video_info = self.analyze_input()
-
-        # Build base
-        base_file, base_cmd = self.build_base_pipeline()
-        if not self.run_command(base_cmd, "Building base (crop + enhance)"):
-            raise RuntimeError("Base processing failed")
-
-        outputs.append(base_file)
-
-        # Export aspect ratios
-        if self.config.aspect_ratios:
-            jobs = []
-            for ratio in self.config.aspect_ratios:
-                output, cmd = self.build_aspect_export(base_file, ratio)
-                jobs.append((output, cmd, ratio))
-
-            # Process in parallel
-            if RICH_AVAILABLE:
-                console.print(f"\n[bold]Processing {len(jobs)} aspect ratios in parallel...[/bold]")
-
-            with ThreadPoolExecutor(max_workers=self.config.max_parallel) as executor:
-                futures = {
-                    executor.submit(self.run_command, cmd, f"Export {ratio.value}"): output
-                    for output, cmd, ratio in jobs
-                }
-
-                for future in as_completed(futures):
-                    output = futures[future]
-                    if future.result():
-                        outputs.append(output)
-
-        # Copy outputs to final location
-        final_outputs = []
-        for temp_output in outputs:
-            if temp_output.parent == self.temp_dir:
-                final_path = self.config.output_dir / temp_output.name
-                shutil.copy2(temp_output, final_path)
-                final_outputs.append(final_path)
-            else:
-                final_outputs.append(temp_output)
-
-        return final_outputs
-
-
-def generate_unique_id() -> str:
-    """Generate unique identifier"""
-    import random
-    adj = random.choice(ADJECTIVES)
-    noun = random.choice(NOUNS)
-    return f"{adj}{noun}"
-
-
-def create_parser() -> argparse.ArgumentParser:
-    """Create argument parser"""
-    parser = argparse.ArgumentParser(
-        description="VideoMagic Pro - Ultimate Video Processing Suite",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  # Basic high-quality processing
-  %(prog)s input.mp4
-
-  # Multi-platform export
-  %(prog)s input.mp4 --youtube --tiktok --instagram
-
-  # Custom crop percentage
-  %(prog)s input.mp4 --crop 10 --preset balanced
-
-  # With watermark and subtitles
-  %(prog)s input.mp4 --watermark logo.png --subtitles captions.srt
-        """
-    )
-
-    parser.add_argument('input', type=Path, help="Input video file")
-    parser.add_argument('-o', '--output-dir', type=Path, help="Output directory (default: same as input)")
-
-    # Processing options
-    parser.add_argument('--crop', type=int, default=DEFAULT_CROP_PERCENT,
-                       help=f"Crop percentage (default: {DEFAULT_CROP_PERCENT}%%)")
-    parser.add_argument('--preset', choices=['quality', 'balanced', 'fast'], default='quality',
-                       help="Encoding preset (default: quality)")
-    parser.add_argument('--fps', type=int, default=60, help="Target FPS (default: 60)")
-
-    # Export formats
-    parser.add_argument('--youtube', action='store_true', help="Export for YouTube (16:9 1080p)")
-    parser.add_argument('--tiktok', action='store_true', help="Export for TikTok (9:16 1080x1920)")
-    parser.add_argument('--instagram', action='store_true', help="Export for Instagram (1:1 1080x1080)")
-    parser.add_argument('--reels', action='store_true', help="Export for Instagram Reels (4:5 1080x1350)")
-    parser.add_argument('--cinematic', action='store_true', help="Export cinematic (21:9 3840x1600)")
-    parser.add_argument('--all-formats', action='store_true', help="Export all formats")
-
-    # Enhancements
-    parser.add_argument('--watermark', type=Path, help="Watermark image (PNG)")
-    parser.add_argument('--subtitles', type=Path, help="Subtitles file (SRT)")
-    parser.add_argument('--sfx-csv', type=Path, help="Sound effects CSV")
-    parser.add_argument('--music-csv', type=Path, help="Background music CSV")
-
-    # Advanced
-    parser.add_argument('--parallel', type=int, default=2, help="Max parallel exports (default: 2)")
-    parser.add_argument('--keep-temp', action='store_true', help="Keep intermediate files")
-    parser.add_argument('--dry-run', action='store_true', help="Show commands without executing")
-
-    parser.add_argument('--version', action='version', version=f'%(prog)s {VERSION}')
-
-    return parser
-
-
-def main():
-    """Main entry point"""
-    parser = create_parser()
-    args = parser.parse_args()
-
-    # Validate input
-    if not args.input.exists():
-        print(f"Error: Input file not found: {args.input}")
-        sys.exit(1)
-
-    # Check for FFmpeg
-    if not shutil.which('ffmpeg'):
-        print("Error: FFmpeg not found. Please install FFmpeg first.")
-        sys.exit(1)
-
-    # Set output directory
-    output_dir = args.output_dir or args.input.parent
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # Build aspect ratio list
-    aspect_ratios = []
-    if args.all_formats:
-        aspect_ratios = list(AspectRatio)
+import captions
+import tighten
+from posting import inspect_post
+from framing import contact_sheet, focus_value, framing, keyframes, track
+from settings import byte_limit, parse_with_presets, preset_path, save_preset, seconds
+
+FORMATS = {
+    'youtube': ('YT1080p', 1920, 1080),
+    'tiktok': ('TT1080x1920', 1080, 1920),
+    'instagram': ('IG1080x1080', 1080, 1080),
+    'reels': ('REELS1080x1350', 1080, 1350),
+    'cinematic': ('CIN3840x1600', 3840, 1600),
+}
+PRESETS = {'quality': ('slow', 18), 'balanced': ('medium', 20), 'fast': ('fast', 23)}
+QUALITY = {'excellent': 15, 'near-lossless': 10, 'lossless': 0}
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument('input', type=Path, help='clip or folder of clips')
+    parser.add_argument('--focus', type=focus_value, default='centre',
+                        help='left, centre, right, 0–100%% or auto')
+    parser.add_argument('--preview', action='store_true', help='only create a PNG crop sheet')
+    parser.add_argument('--trim', nargs=2, type=seconds, metavar=('START', 'END'))
+    edit = parser.add_mutually_exclusive_group()
+    edit.add_argument('--tighten', action='store_true', help='list suggested silence cuts without exporting')
+    edit.add_argument('--cut', type=seconds, nargs=2, action='append', metavar=('START', 'END'),
+                      help='accept a cut in seconds relative to the trim (repeatable)')
+    parser.add_argument('--max-size', type=byte_limit, help='two-pass file cap, e.g. 25MB')
+    parser.add_argument('-o', '--output-dir', '--output', type=Path)
+    parser.add_argument('-c', '--crop', type=int, default=8, help='percent per side (0–49)')
+    parser.add_argument('-p', '--preset', choices=PRESETS, default='quality')
+    parser.add_argument('--fps', type=int, default=60, help='constant output rate (default 60)')
+    for name, (_, width, height) in FORMATS.items():
+        parser.add_argument('--' + name, action='store_true', help=f'{width}x{height}')
+    parser.add_argument('--all-formats', action='store_true', help='export all five sizes')
+    parser.add_argument('--all', action='store_true', help='all sizes (first three via Bash)')
+    parser.add_argument('--bash-compat', action='store_true', help=argparse.SUPPRESS)
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument('--max', action='store_true', help='deinterlace, interpolate and encode losslessly')
+    profiles.add_argument('--ultra', action='store_true', help='stronger sharpening and performance log')
+    parser.add_argument('--quality', choices=QUALITY, help='select Ultra video quality')
+    parser.add_argument('--interpolate', action='store_true', help='motion-compensated FPS conversion')
+    parser.add_argument('--metrics', action='store_true', help='write a performance log')
+    encoders = parser.add_mutually_exclusive_group()
+    encoders.add_argument('--no-gpu', action='store_true', help='use libx264 (default)')
+    encoders.add_argument('--encoder', choices=['x264', 'nvenc', 'qsv', 'amf'])
+    parser.add_argument('--watermark', type=Path, help='PNG at bottom right')
+    parser.add_argument('--subtitles', '--captions', type=Path, help='UTF-8 SRT or WebVTT')
+    parser.add_argument('--caption-mode', choices=['burn', 'track'], default='burn')
+    parser.add_argument('--focus-at', nargs=2, action='append', metavar=('SECONDS', 'PERCENT'))
+    parser.add_argument('--check', action='store_true', help='check each finished export before posting')
+    for kind in ('sfx', 'music'):
+        parser.add_argument(f'--{kind}-csv', type=Path, help='CSV with file,start,volume')
+    parser.add_argument('--parallel', type=int, default=2, help='concurrent exports')
+    parser.add_argument('--keep-temp', action='store_true', help='retain staging directory')
+    parser.add_argument('--dry-run', action='store_true', help='print commands without writing files')
+    parser.add_argument('-v', '--version', action='version', version='VideoMagic 2.0')
+    args = parse_with_presets(parser, FORMATS, argv)
+    if args.caption_mode == 'track' and not args.subtitles:
+        parser.error('--caption-mode track requires --captions')
+    if args.focus_at:
+        args.focus_at = [(seconds(t), focus_value(x)) for t, x in args.focus_at]
+        if (args.focus == 'auto' or any(x == 'auto' for _, x in args.focus_at)
+                or any(a[0] >= b[0] for a, b in zip(args.focus_at, args.focus_at[1:]))):
+            parser.error('Use increasing focus times and manual percentages')
+    if args.trim and args.trim[0] >= args.trim[1]:
+        parser.error('trim end must be after start')
+    if args.max_size is not None and (args.max_size < 4096 or args.max or
+            args.quality == 'lossless' or args.encoder not in (None, 'x264')):
+        parser.error('--max-size needs lossy x264 and at least 4096 bytes')
+    if not 0 <= args.crop < 50 or args.fps <= 0 or args.parallel <= 0:
+        parser.error('crop must be 0–49 and fps and parallel must be positive')
+    if args.max and args.quality:
+        parser.error('--max uses lossless quality')
+    if args.quality:
+        args.ultra = True
+    if args.ultra and not args.quality:
+        args.quality = 'near-lossless'
+    if (args.max or args.quality == 'lossless') and args.encoder not in (None, 'x264'):
+        parser.error('lossless video requires x264')
+    return args
+
+
+def media(path, local_only=False):
+    info = json.loads(subprocess.check_output([
+        'ffprobe', '-v', 'error', *(LOCAL_INPUT if local_only else []), '-show_streams', '-show_format', '-of', 'json', path
+    ]))
+    video = next((s for s in info['streams'] if s['codec_type'] == 'video'
+                  and not s['disposition']['attached_pic']), None)
+    if not video:
+        raise ValueError(f'No video in {path}')
+    duration = float(info['format'].get('duration', video.get('duration', 0)))
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError(f'Unknown video duration in {path}')
+    return duration, video, sum(s['codec_type'] == 'audio' for s in info['streams'])
+
+
+def mixes(args):
+    for path in (args.sfx_csv, args.music_csv):
+        if not path:
+            continue
+        with path.open(encoding='utf-8-sig', newline='') as handle:
+            reader = csv.DictReader(handle, strict=True)
+            if reader.fieldnames != ['file', 'start', 'volume']:
+                raise ValueError(f'{path} requires file,start,volume')
+            for row in reader:
+                start, volume = float(row['start'] or ''), float(row['volume'] or '')
+                if not (0 <= start < math.inf and 0 <= volume < math.inf):
+                    raise ValueError(f'Invalid timing or volume on line {reader.line_num}')
+                if not row['file'] or None in row:
+                    raise ValueError(f'Invalid CSV row on line {reader.line_num}')
+                source = path.parent / row['file']
+                if not source.is_file():
+                    raise ValueError(f'Missing audio file {source}')
+                yield source.absolute(), start, volume
+            if reader.line_num == 1:
+                raise ValueError(f'Empty mix in {path}')
+
+
+LOCAL_INPUT = ['-protocol_whitelist', 'file', '-format_whitelist', 'mov,matroska,webm,avi']
+
+
+def site_for(width, height):
+    return next((site for site, (_, w, h) in FORMATS.items()
+                 if (width, height) == (w, h)), 'cinematic')
+
+
+def inputs(args, preview_time=None):
+    cmd = ['ffmpeg', '-nostdin', '-n', '-v', 'error', '-xerror']
+    if preview_time is not None:
+        cmd += ['-ss', str((args.trim or [0])[0] + preview_time)]
+    elif args.trim:
+        start, end = args.trim
+        cmd += ['-ss', str(start), '-t', str(end-start)]
+    if getattr(args, 'local_only', False):
+        cmd.extend(LOCAL_INPUT)
+    return cmd + ['-i', str(args.input.absolute())]
+
+
+def targets(args):
+    selected = [key for i, key in enumerate(FORMATS) if getattr(args, key)
+                or args.all_formats or (args.all and (not args.bash_compat or i < 3))]
+    tag = '_MAX' if args.max else f'_ULTRA_{args.quality.upper()}' if args.ultra else ''
+    if not selected and args.preview and not tag:
+        selected = list(FORMATS)
+    if not selected and tag:
+        selected = ['youtube']
+    for key in selected or [None]:
+        suffix, width, height = FORMATS[key] if key else ('ENHANCED', None, 1080)
+        yield f'{args.input.stem}{tag}_{suffix}.mp4', width, height
+
+
+HDR_FILTERS = ['zscale=transfer=linear:npl=100', 'format=gbrpf32le',
+                        'zscale=primaries=bt709', 'tonemap=mobius:desat=2:peak=10',
+                        'zscale=transfer=bt709:matrix=bt709:range=limited',
+                        'format=yuv420p']
+
+
+def video_filters(args, width, height, duration):
+    filters = []
+    if args.hdr:
+        filters.extend(HDR_FILTERS)
+    if args.max:
+        filters.append('yadif=deint=interlaced')
+    if args.crop:
+        filters.append(f'crop=trunc(iw*{100-2*args.crop}/200)*2:ih')
+    if width:
+        filters.append(framing('auto' if args.focus_at else args.focus, width, height))
+        scale = f'scale={width}:{height}:flags=lanczos'
     else:
-        if args.youtube:
-            aspect_ratios.append(AspectRatio.YOUTUBE_16_9)
-        if args.tiktok:
-            aspect_ratios.append(AspectRatio.TIKTOK_9_16)
-        if args.instagram:
-            aspect_ratios.append(AspectRatio.INSTAGRAM_1_1)
-        if args.reels:
-            aspect_ratios.append(AspectRatio.INSTAGRAM_4_5)
-        if args.cinematic:
-            aspect_ratios.append(AspectRatio.CINEMATIC_21_9)
-
-    # Create configuration
-    config = ProcessingConfig(
-        input_file=args.input,
-        output_dir=output_dir,
-        crop_percent=args.crop,
-        preset=args.preset,
-        target_fps=args.fps,
-        aspect_ratios=aspect_ratios,
-        watermark=args.watermark,
-        subtitles=args.subtitles,
-        sfx_csv=args.sfx_csv,
-        music_csv=args.music_csv,
-        max_parallel=args.parallel,
-        keep_intermediates=args.keep_temp
-    )
-
-    # Show banner
-    if RICH_AVAILABLE:
-        console.print(Panel.fit(
-            "[bold cyan]VideoMagic Pro v" + VERSION + "[/bold cyan]\n"
-            "[dim]Ultimate Video Processing Suite[/dim]",
-            border_style="cyan"
-        ))
+        scale = "scale='round(540*dar)*2':1080:flags=lanczos"
+    if args.preview and not args.cut:
+        if args.focus == 'auto' or args.focus_at or args.subtitles:
+            filters.append(f'trim=start={max(0, duration/2 - .04)}')
+    elif args.interpolate or args.max:
+        # minterpolate needs future frames to emit the tail of the clip.
+        filters.extend(['tpad=stop=4:stop_mode=clone', f'minterpolate=fps={args.fps}',
+                        f'trim=duration={duration}'])
     else:
-        print(f"\n{'='*60}")
-        print(f"VideoMagic Pro v{VERSION} - Ultimate Video Processing Suite")
-        print(f"{'='*60}\n")
+        # FFmpeg 8+ can round a final VFR packet beyond the container end.
+        # Bound the CFR timeline without changing the input presentation times.
+        frames = max(1, math.floor(duration * args.fps + .5))
+        filters.extend([f'fps={args.fps}', f'trim=end_frame={frames}'])
+    if args.cut:
+        filters.append(args.timeline.video())
+        if args.preview:
+            filters.append(f'trim=start={max(0, args.timeline.duration/2 - .04)}')
+    filters.append(scale)
+    sharpen = '5:5:0.8:3:3:0.4' if args.max or args.ultra else '5:5:0.5:5:5:0.2'
+    filters.extend(['setsar=1', 'format=yuv420p', 'unsharp=' + sharpen])
+    if args.subtitles and args.caption_mode == 'burn':
+        filters.append(captions.burn_filter(site_for(width, height)))
+    return ','.join(filters)
 
-    # Process
+
+def encoding(args):
+    speed, quality = PRESETS[args.preset]
+    if args.max:
+        quality = 0
+    elif args.ultra:
+        quality = QUALITY[args.quality]
+    if args.encoder == 'nvenc':
+        preset = {'quality': 'p7', 'balanced': 'p5', 'fast': 'p3'}[args.preset]
+        return ['-c:v', 'h264_nvenc', '-preset', preset, '-rc', 'constqp', '-qp', str(quality)]
+    if args.encoder == 'qsv':
+        return ['-c:v', 'h264_qsv', '-preset', speed, '-global_quality', str(quality)]
+    if args.encoder == 'amf':
+        return ['-c:v', 'h264_amf', '-rc', 'cqp', '-qp_i', str(quality), '-qp_p', str(quality)]
+    return ['-c:v', 'libx264', '-preset', speed, '-crf', str(quality)]
+
+
+def audio_tracks(args, count):
+    """Keep original audio ordinals, including when an earlier decoder is missing."""
+    usable = []
+    for index in range(count):
+        cmd = inputs(args) + ['-map', f'0:a:{index}', '-frames:a', '1', '-f', 's16le', '-']
+        result = subprocess.run(cmd, capture_output=True)
+        if not result.returncode and result.stdout:
+            usable.append(index)
+            continue
+        message = f'Skipping audio track {index+1} (0:a:{index}): FFmpeg could not decode it.'
+        print(message, file=sys.stderr)
+        if getattr(args, 'monitor', None):
+            args.monitor.warn(message)
+    return usable
+
+
+def command(args, target, duration, tracks, extras):
+    name, width, height = target
+    seek = None
+    if args.preview and not args.cut and args.focus != 'auto' and not args.focus_at and not args.subtitles:
+        # Seek once per size instead of decoding half of a long clip repeatedly.
+        seek = max(0, duration/2 - .04)
+    cmd = inputs(args, seek)
+    graph = ['[0:V:0]' + video_filters(args, width, height, duration) + '[picture]']
+    video = '[picture]'
+    if args.watermark:
+        cmd.extend(['-i', str(args.watermark.absolute())])
+        graph.append('[picture][1:v:0]overlay=W-w-16:H-h-16[marked]')
+        video = '[marked]'
+
+    if args.preview:
+        return cmd + ['-filter_complex', ';'.join(graph), '-map', video, '-frames:v', '1',
+                      '-c:v', 'png', '-f', 'image2pipe', '-']
+    audio = []
+    if extras:
+        labels = [f'[0:a:{tracks[0]}]'] if tracks else ['[bed]']
+        if not tracks:
+            graph.append(f'anullsrc=r=48000:cl=stereo:d={duration}[bed]')
+        for i, (source, start, volume) in enumerate(extras, 2 if args.watermark else 1):
+            cmd.extend(['-i', str(source)])
+            labels.append(f'[sound{i}]')
+            graph.append(f'[{i}:a:0]volume={volume},adelay={round(start*1000)}:all=1{labels[-1]}')
+        graph.append(''.join(labels) + f'amix=inputs={len(labels)}:duration=longest:normalize=0[mix]')
+        audio.append('[mix]')
+    audio.extend(f'[0:a:{i}]' for i in tracks[int(bool(extras)):])
+    maps = ['-map', video]
+    for i, source in enumerate(audio):
+        # loudnorm can leave a gap before its final output buffer. Re-clock
+        # from actual sample counts, preserving both start offset and tail.
+        graph.append(f'{source}atrim=duration={duration},{args.timeline.audio()}loudnorm=I=-16:TP=-1.5:LRA=11,'
+                     f'asetpts=N/SR/TB+STARTPTS[a{i}]')
+        maps.extend(['-map', f'[a{i}]'])
+    if args.subtitles and args.caption_mode == 'track':
+        stream = 1 + int(bool(args.watermark)) + len(extras)
+        cmd.extend(['-f', 'srt', '-i', 'caption.srt'])
+        maps.extend(['-map', f'{stream}:s:0', '-c:s', 'mov_text', '-metadata:s:s:0', 'title=Captions'])
+    cmd.extend(['-filter_complex', ';'.join(graph), *maps, *encoding(args), '-pix_fmt', 'yuv420p'])
+    if args.cut:
+        # select can lose the nominal rate (7.x) or retain the original
+        # EOF timestamp (8.0). Declare the edited timeline to the muxer.
+        cmd.extend(['-r:v', str(args.fps), '-t', str(args.timeline.duration)])
+    if args.hdr:
+        cmd.extend(['-colorspace', 'bt709', '-color_primaries', 'bt709',
+                    '-color_trc', 'bt709', '-color_range', 'tv'])
+    if audio:
+        bitrate = '320k' if args.max or args.ultra else '192k'
+        cmd.extend(['-c:a', 'aac', '-b:a', bitrate, '-ar', '48000'])
+    return cmd + ['-movflags', '+faststart', './' + name]
+
+
+def passes(cmd, bitrate, attempt):
+    # Use separate logs for concurrent targets and new paths on each retry.
+    index = cmd.index('-crf')
+    common = cmd[:index] + ['-b:v', str(bitrate)] + cmd[index+2:-1]
+    key = hashlib.sha256(cmd[-1].encode()).hexdigest()[:12]
+    common += ['-passlogfile', f'pass-{attempt}-{key}']
+    yield common + ['-pass', '1', '-f', 'null', '-']
+    yield common + ['-pass', '2', cmd[-1]]
+
+
+def encode(args, stage, cmd, duration, tracks):
+    def run(command_line):
+        if args.dry_run:
+            print(shlex.join(command_line))
+        elif getattr(args, 'monitor', None):
+            args.monitor.encode(command_line, stage, duration, cmd[-1])
+        else:
+            args.processes.check(command_line, stage)
+
+    if not args.max_size or args.preview:
+        run(cmd)
+        return
+    # Allow for MP4 boxes, audio packets and imperfect rate control.
+    audio = tracks * (320000 if args.ultra else 192000)
+    bitrate = int((args.max_size * .96 - 3072) * 8 / duration - audio)
+    for attempt in range(4):
+        if bitrate < 16000:
+            break
+        for step in passes(cmd, bitrate, attempt):
+            run(step)
+        if args.dry_run:
+            return
+        output = stage / cmd[-1]
+        actual = output.stat().st_size
+        if actual < args.max_size:
+            return
+        output.unlink()
+        bitrate = int(bitrate * .9 * args.max_size / actual)
+    raise ValueError(f'Cannot fit {cmd[-1]} under {args.max_size} bytes. '
+                     'Shorten the trim or increase --max-size.')
+
+
+def verify(path, job, args, duration, tracks):
+    name, width, height = job
+    length, video, count = media(path)
+    if count != tracks:
+        raise ValueError(f'Unexpected audio count in {name}')
+    if abs(length - duration) > 1 / args.fps + .025:
+        raise ValueError(f'Unexpected duration in {name}: {length}s (wanted {duration}s)')
+    if (video['height'] != height or (width and video['width'] != width)
+            or video.get('sample_aspect_ratio') != '1:1'
+            or Fraction(video['avg_frame_rate']) != args.fps):
+        raise ValueError(f'Unexpected dimensions, pixel aspect or frame rate in {name}')
+    if args.max_size and path.stat().st_size >= args.max_size:
+        raise ValueError(f'{name} exceeds the byte limit')
+    if args.hdr and any(video.get(key) != 'bt709' for key in
+                        ('color_space', 'color_transfer', 'color_primaries')):
+        raise ValueError(f'Unexpected SDR colour tags in {name}')
+
+
+def export(args, batch=False, monitor=None):
+    args.monitor = monitor
+    for path in (args.input, args.watermark, args.subtitles):
+        if path and not path.is_file():
+            raise ValueError(f'File not found: {path}')
+    duration, video, tracks = media(args.input.absolute(), getattr(args, 'local_only', False))
+    args.hdr = video.get('color_transfer') in ('smpte2084', 'arib-std-b67')
+    if args.hdr:
+        print('Tone mapping HDR to limited-range BT.709 SDR', file=sys.stderr)
+    if args.trim:
+        start, end = args.trim
+        if end > duration + .001:
+            raise ValueError(f'Trim exceeds clip duration ({duration}s)')
+        duration = end - start
+    if args.focus_at and args.focus_at[-1][0] > duration + .001:
+        raise ValueError('Focus point falls after the end of the trim.')
+    if args.tighten:
+        intervals = tighten.proposals(inputs(args), audio_tracks(args, tracks), duration, args.fps)
+        print(f'{args.input.name}: {len(intervals)} suggested cuts. No edits applied.')
+        for a, b in intervals:
+            print(f'  --cut {a:.3f} {b:.3f}')
+        return True
+    args.timeline = tighten.Timeline(duration, args.fps, args.cut)
+    extras = list(mixes(args))
+    tracks = list(range(tracks)) if args.preview or args.dry_run else audio_tracks(args, tracks)
+    expected = max(len(tracks), int(bool(extras)))
+    destination = (args.output_dir or args.input.parent).absolute()
+    jobs = list(targets(args))
+    commands = [command(args, job, duration, tracks, extras) for job in jobs]
+    source_duration = duration
+    duration = args.timeline.duration
+    if args.dry_run:
+        print(f'Stage in a private directory under {destination}')
+        if args.subtitles:
+            print(f'Copy {args.subtitles} to caption.srt')
+        for cmd in commands:
+            encode(args, None, cmd, duration, expected)
+        return True
+
+    destination.mkdir(parents=True, exist_ok=True)
+    names = [name for name, _, _ in jobs]
+    if args.preview:
+        names = [f'{args.input.stem}_preview.png']
+    if batch:
+        # Match both the source and the recipe. A changed file or settings
+        # mismatch is a conflict, never permission to replace an old post.
+        files = [args.input, args.watermark, args.subtitles, *(e[0] for e in extras)]
+        stamps = [(p.stat().st_size, p.stat().st_mtime_ns) for p in files if p]
+        recipe = json.dumps([commands, stamps, args.max_size, args.focus, args.focus_at])
+        key = hashlib.sha256(recipe.encode()).hexdigest()[:24]
+        marker = f'.finished-{key}.json'
+        receipt = destination / marker
+        if receipt.is_file() and all((destination / n).is_file() for n in names):
+            sizes = {n: (destination / n).stat().st_size for n in names}
+            if json.loads(receipt.read_text()) == sizes:
+                return False
+    for name in names:
+        if os.path.lexists(destination / name):
+            raise FileExistsError(f'Refusing to replace {destination / name}')
+
+    stage = Path(tempfile.mkdtemp(dir=destination, prefix='.videomagic-'))
     try:
-        start_time = time.time()
-        processor = VideoProcessor(config)
-        outputs = processor.process()
-        elapsed = time.time() - start_time
-
-        # Show results
-        if RICH_AVAILABLE:
-            console.print("\n[bold green]✓ Processing complete![/bold green]")
-            console.print(f"[dim]Total time: {elapsed:.1f}s[/dim]\n")
-
-            table = Table(title="Output Files")
-            table.add_column("File", style="cyan")
-            table.add_column("Size", justify="right")
-
-            for output in outputs:
-                size_mb = output.stat().st_size / 1024 / 1024
-                table.add_row(output.name, f"{size_mb:.1f} MB")
-
-            console.print(table)
+        # Exercise the publication primitive with private disposable files.
+        test = stage / 'link-source'
+        test.touch()
+        try:
+            os.link(test, stage / 'link-target')
+        except OSError as exc:
+            raise OSError(f'Cannot create hard links in {destination}. Choose a different '
+                          f'output drive with -o before encoding. {exc}') from exc
+        (stage / 'link-target').unlink()
+        test.unlink()
+        if args.subtitles:
+            captions.normalize(args.subtitles, stage / 'caption.srt', source_duration, args.timeline)
+        start = time.monotonic()
+        if args.focus_at:
+            keyframes(args.focus_at, stage)
+        if args.focus == 'auto':
+            track(inputs(args), args.crop, stage, monitor)
+        if args.preview:
+            labels = {'youtube': 'YouTube', 'tiktok': 'TikTok', 'instagram': 'Instagram',
+                      'reels': 'Reels', 'cinematic': 'Cinematic'}
+            sites = {(w, h): labels[key] for key, (_, w, h) in FORMATS.items()}
+            frames = [(sites[w, h], w, h, cmd) for (_, w, h), cmd in zip(jobs, commands)]
+            contact_sheet(stage, names[0], frames)
         else:
-            print(f"\n✓ Processing complete in {elapsed:.1f}s\n")
-            print("Output files:")
-            for output in outputs:
-                size_mb = output.stat().st_size / 1024 / 1024
-                print(f"  - {output.name} ({size_mb:.1f} MB)")
-
-    except KeyboardInterrupt:
-        print("\n\nAborted by user.")
-        sys.exit(130)
-    except Exception as e:
-        if RICH_AVAILABLE:
-            console.print(f"\n[bold red]Error: {e}[/bold red]")
+            args.processes = monitor.processes if monitor else Processes()
+            run_formats(commands, args.parallel, args.processes,
+                        lambda cmd: encode(args, stage, cmd, duration, expected))
+            for job in jobs:
+                path = stage / job[0]
+                if args.caption_mode == 'track':
+                    width = job[1] or media(path)[1]['width']
+                    captions.position_track(path, site_for(*job[1:]), width, job[2])
+                verify(path, job, args, duration, expected)
+                if args.check:
+                    report = inspect_post(path, site_for(*job[1:]), media(path),
+                                          monitor.analyze if monitor else subprocess.run)
+                    if monitor:
+                        monitor.report(report)
+                    else:
+                        print(report['scope'], report['summary'], report['date'], report['source'])
+                        for message in report['messages']:
+                            print(' -', message)
+        elapsed = time.monotonic() - start
+        if batch:
+            sizes = {n: (stage / n).stat().st_size for n in names}
+            (stage / marker).write_text(json.dumps(sizes))
+        if (args.metrics or args.ultra) and not args.preview:
+            log = f'perf_log_{time.time_ns()}.txt'
+            size = sum((stage / name).stat().st_size for name in names)
+            level = 'lossless' if args.max else args.quality or args.preset
+            (stage / log).write_text(
+                f'Encoder: {encoding(args)[1]}\nQuality: {level}\n'
+                f'Duration: {duration:.3f}s\nProcessing time: {elapsed:.3f}s\n'
+                f'Speed: {duration/elapsed:.2f}x\nInput bytes: {args.input.stat().st_size}\n'
+                f'Output bytes: {size}\n', encoding='utf-8')
+            names.append(log)
+        if monitor:
+            monitor.publishing()
+        for name in names:
+            # Atomic create without replacement, even if another job finished meanwhile.
+            os.link(stage / name, destination / name)
+            print(destination / name)
+        if batch and not receipt.exists():
+            os.link(stage / marker, receipt)
+        return True
+    finally:
+        if args.keep_temp:
+            print(f'Staging directory: {stage}')
         else:
-            print(f"\nError: {e}")
+            shutil.rmtree(stage)
+
+
+ERRORS = (OSError, ValueError, csv.Error, subprocess.CalledProcessError)
+
+
+def main(args):
+    if args.save_preset and not args.dry_run and not args.tighten:
+        path = preset_path(args.settings_dir, args.save_preset)
+        if os.path.lexists(path):
+            raise FileExistsError(f'Preset already exists: {path}')
+    if not args.input.is_dir():
+        export(args)
+        if args.save_preset and not args.dry_run and not args.tighten:
+            save_preset(args)
+        return
+    root = args.output_dir or args.input / 'exports'
+    suffixes = {'.mp4', '.mov', '.avi', '.mkv', '.webm', '.m4v', '.mts', '.m2ts'}
+    done = skipped = failed = 0
+    for path in sorted(args.input.iterdir()):
+        if not path.is_file() or path.suffix.lower() not in suffixes:
+            continue
+        clip = copy.copy(args)
+        clip.input = path
+        clip.output_dir = root / path.name
+        try:
+            if export(clip, batch=True):
+                done += 1
+            else:
+                skipped += 1
+                print(f'Skipped {path.name}')
+        except ERRORS as exc:
+            print(f'Failed {path.name}: {exc}', file=sys.stderr)
+            failed += 1
+    action = 'analyzed' if args.tighten else 'planned' if args.dry_run else 'finished'
+    print(f'{done} {action}, {skipped} skipped, {failed} failed')
+    if failed:
         sys.exit(1)
+    if (done or skipped) and args.save_preset and not args.dry_run and not args.tighten:
+        save_preset(args)
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main(parse_args())
+    except KeyboardInterrupt:
+        print('Export cancelled.', file=sys.stderr)
+        sys.exit(130)
+    except ERRORS as exc:
+        sys.exit(f'VideoMagic failed: {exc}')

@@ -1,257 +1,160 @@
-# VideoMagic Pro - Ultimate Video Processing Suite
+# VideoMagic
 
-**Version:** 1.0.0
-**Status:** Ready for Testing
+Export H.264 MP4s from a local video with Python 3.9+ and FFmpeg (including
+ffprobe, libx264 and AAC) on your PATH. Use an FFmpeg build with libass for
+subtitles, minterpolate for motion interpolation and zscale + tonemap for
+HDR. For preview and tests install Pillow with
+`python3 -m pip install "Pillow>=10.1"`.
 
-## 📁 What's in This Folder
+## Open the local editor
 
-This suite combines features from all your video processing scripts:
-- `arc_magic.sh` - Smart crop-first pipeline
-- `gamecut.py` - Interactive CLI with rich UI
-- `one-video-matrix.ps1` - CSV-based audio mixing
-- `ArcMagicPro.ps1` - Modular architecture
-
-## 🎯 Three Versions Available
-
-### 1. **video-magic.py** (Python) - Recommended for Linux/WSL
-- **Best for:** Interactive use, rich progress bars
-- **Requires:** Python 3.7+, ffmpeg
-- **Optional:** `pip install rich` for better UI
-
-```bash
-# Basic usage
-python3 video-magic.py input.mp4
-
-# Multi-platform export
-python3 video-magic.py input.mp4 --youtube --tiktok --instagram
-
-# Custom settings
-python3 video-magic.py input.mp4 --crop 10 --preset balanced --all-formats
+```sh
+python3 studio.py
 ```
 
-### 2. **video-magic.sh** (Bash) - Best for Automation
-- **Best for:** Scripts, cron jobs, minimal dependencies
-- **Requires:** bash, ffmpeg
-- **Features:** Progress bars, parallel exports
+Open the full address printed in the terminal. It includes a fresh access
+key. Keep it private. The server binds only to 127.0.0.1. The page uses
+local assets and makes no requests to outside services. Press Ctrl+C to
+stop the server and remove temporary uploads. Keep enough disk space for
+a local copy of each clip and its exports.
 
-```bash
-# Make executable (first time)
-chmod +x video-magic.sh
+Drop clips or a folder, scrub the frame and drag the horizontal focus.
+Choose **Set point** to start a path, then scrub and drag again. The five
+thumbnails show framing. Click to toggle sizes. Trim, focus points, captions and cuts stay
+with each clip. Format, speed and size settings apply to the queue. Saved presets come from `~/.videomagic`.
+Progress uses FFmpeg timestamps. Cancel stops the active encode and the
+rest of the queue. Completed clips remain in new subfolders of `exports/`
+(or start with `-o DIR`). Refresh to start a fresh queue.
 
-# Basic usage
-./video-magic.sh input.mp4
+## Tighten
 
-# Multi-platform
-./video-magic.sh input.mp4 --youtube --tiktok --instagram
+Choose **Find long silences** on a clip. VideoMagic looks for at least a
+second below −38 dB on every playable source track. It leaves about 150 ms
+at each edge and rounds to video frames. **Preview join** shows the frames
+on either side and plays up to a second of audio from each side on the first
+playable track. Only **Accept cut** adds a cut to the export. You can undo
+it before exporting. Changing the trim, frame rate or preset clears proposals.
 
-# Custom crop
-./video-magic.sh input.mp4 --crop 10 --preset balanced --all
+```sh
+python3 video-magic.py clip.mp4 --tighten
+python3 video-magic.py clip.mp4 --cut 1.15 2.45 --cut 3.75 5.05 --captions words.vtt --youtube
 ```
 
-### 3. **VideoMagic.ps1** (PowerShell) - Best for Windows
-- **Best for:** Windows users, GUI progress
-- **Requires:** PowerShell 5.1+, ffmpeg
-- **Features:** Parallel jobs, colorful output
+The first command lists suggestions without creating a video. Copy only
+the ranges you want into the second command. Times refer to the original
+trimmed timeline, even for later cuts. Both caption modes follow the edits.
+A cue entirely inside a cut disappears. The source is never modified.
 
-```powershell
-# Basic usage
-.\VideoMagic.ps1 -InputFile "input.mp4"
+## Captions and posting checks
 
-# Multi-platform export
-.\VideoMagic.ps1 -InputFile "input.mp4" -YouTube -TikTok -Instagram
-
-# All formats with custom crop
-.\VideoMagic.ps1 -InputFile "input.mp4" -AllFormats -CropPercent 10 -Preset balanced
+```sh
+python3 video-magic.py clip.mp4 --tiktok --focus-at 0 25 --focus-at 4 80 --captions words.vtt --caption-mode track --check
 ```
 
-## 🚀 Quick Start
+- Focus times are seconds from the start of the trim. Values represent
+  horizontal crop travel in percent, interpolated between points.
+- Supply plain UTF-8 SRT or VTT timed to the trimmed clip. No transcription
+  runs. `--captions` (also `--subtitles`) burns text by default. `track`
+  embeds switchable MP4 timed text. Both use format-specific inset areas.
+  Players can override track placement and sites may drop the track.
+  Styling is discarded and long cues are split into two-line pages.
+- `--check` inspects finished files. It checks duration and bytes, samples
+  up to 30 seconds for black bars and measures first-track loudness.
+  [platforms.json](platforms.json) records the upload routes, dates and
+  sources. Unconfirmed limits are marked. Inset areas, bar detection and
+  loudness are editing guidance. Upload rules can vary by account and app.
 
-### Test with Your ARC Raiders Video
+## From one recording to five posts
 
-```bash
-# Copy one of your test videos to this folder first
-cd /root/video-magic-suite
-
-# Test Python version
-python3 video-magic.py ~/Videos/your-video.mp4 --youtube
-
-# Test Bash version
-./video-magic.sh ~/Videos/your-video.mp4 --youtube
-
-# Test PowerShell version (on Windows)
-.\VideoMagic.ps1 -InputFile "C:\Users\miciu\Videos\your-video.mp4" -YouTube
+```sh
+python3 video-magic.py clip.mp4 --preview --all-formats --focus auto --crop 0 --save-preset game
+python3 video-magic.py clip.mp4 --use-preset game --trim 0:05 0:20 --max-size 25MB
+python3 video-magic.py footage/ --use-preset game -o posts/
 ```
 
-## 🎨 Features Comparison
+- `--preview` writes one small PNG showing a frame near the midpoint in
+  each chosen format (all five by default). Check it before exporting.
+- `--focus left|centre|right` anchors horizontal framing after the edge
+  crop. A percentage like `70%` sets the position between the leftmost and
+  rightmost crops. Use `--crop 0` for subjects close to an edge.
+  `auto` samples motion six times per second, filters spikes, ignores tiny
+  changes and limits pan speed. It warns and holds the last position or
+  centres when unsure. Camera pans and multiple movers can confuse it.
+- `--trim START END` uses seconds or timestamps. END is an absolute time.
+  Added sounds and captions use the trimmed timeline. `--max-size 25MB`
+  caps **each file** at less than 25,000,000 bytes. Use MB, MiB, KB or B.
+  Lossy x264 runs two passes, retries oversize files at lower bitrates and
+  fails without publishing if the limit is too small.
+- Presets are new JSON files in `~/.videomagic` or `--settings-dir DIR`.
+  They store formats, framing, quality, FPS and limits. Clip paths, assets
+  and trims stay local to one run. Command-line values override saved
+  numbers and format flags add to the selection.
+- Pass a folder to process its top-level video files in order. Each gets
+  its own subfolder in `exports/` or `-o DIR`. Keep the hidden completion
+  receipts for safe reruns. Matching jobs skip, conflicts and broken clips
+  count as failures, and the final summary returns nonzero on any failure.
+- Tagged PQ and HLG clips are tone-mapped to limited-range BT.709 SDR.
+  Variable frame timing is converted using presentation timestamps to
+  keep playback aligned with audio.
 
-| Feature | Python | Bash | PowerShell |
-|---------|--------|------|------------|
-| Smart Crop (center-focused) | ✅ | ✅ | ✅ |
-| GPU Detection (NVENC/QSV/AMF) | ✅ | ✅ | ✅ |
-| YouTube 16:9 Export | ✅ | ✅ | ✅ |
-| TikTok 9:16 Export | ✅ | ✅ | ✅ |
-| Instagram 1:1 Export | ✅ | ✅ | ✅ |
-| Reels 4:5 Export | ✅ | ❌ | ✅ |
-| Cinematic 21:9 Export | ✅ | ❌ | ✅ |
-| Parallel Processing | ✅ | ✅ | ✅ |
-| Progress Bars | ✅ (rich) | ✅ (custom) | ✅ (native) |
-| Audio Loudness Normalization | ✅ | ✅ | ✅ |
-| Unique File IDs | ✅ | ✅ | ✅ |
-| Quality Presets | ✅ | ✅ | ✅ |
+## Formats and options
 
-## ⚙️ Command Line Options
-
-### Common Options (all versions)
-
-| Option | Description | Default |
-|--------|-------------|---------|
-| `--crop N` | Crop percentage from edges | 8% |
-| `--preset quality\|balanced\|fast` | Encoding quality | quality |
-| `--youtube` | Export 16:9 1080p | - |
-| `--tiktok` | Export 9:16 1080x1920 | - |
-| `--instagram` | Export 1:1 1080x1080 | - |
-| `--all` / `--all-formats` | Export all formats | - |
-| `--help` | Show help | - |
-
-## 🔧 Installation Requirements
-
-### For All Versions
-```bash
-# Ubuntu/Debian/WSL
-sudo apt update && sudo apt install ffmpeg
-
-# macOS
-brew install ffmpeg
-
-# Windows (PowerShell as Admin)
-winget install Gyan.FFmpeg
+```sh
+python3 video-magic.py "my clip.mp4" --youtube --tiktok -o exports
+python3 video-magic.py clip.mp4 --all-formats --crop 0 --fps 30 --preset fast
+python3 video-magic.py clip.mp4 --ultra --quality excellent
+python3 video-magic.py clip.mp4 --max --no-gpu
+python3 video-magic.py --help
 ```
 
-### Python-Specific (Optional but Recommended)
-```bash
-pip3 install rich  # For better progress bars and colors
-```
+With no format selected, you get a 1080-pixel-high `clip_ENHANCED.mp4` at
+the cropped display ratio. Max and Ultra default to YouTube. Combine flags
+or use `--all-formats` for all five crops with square pixels.
 
-## 📊 What Gets Created
+| Flag | Pixels | Display ratio |
+| --- | --- | --- |
+| `--youtube` | 1920×1080 | 16∶9 |
+| `--tiktok` | 1080×1920 | 9∶16 |
+| `--instagram` | 1080×1080 | 1∶1 |
+| `--reels` | 1080×1350 | 4∶5 |
+| `--cinematic` | 3840×1600 | 12∶5 |
 
-When you run any version, you'll get:
+- `--crop N` trims N percent from **each horizontal side** before framing
+  (0–49, default 8). `--fps N` sets a constant rate (default 60).
+- CPU x264 is the default. `--preset quality|balanced|fast` controls encoding
+  speed and standard quality. Hardware requires an explicit
+  `--encoder nvenc|qsv|amf` and a working device.
+- `--ultra` adds stronger sharpening and a performance log. `--quality`
+  selects Ultra with `excellent`, `near-lossless` (default) or `lossless`.
+  `--max` deinterlaces flagged frames, sharpens and interpolates motion.
+  Max and lossless Ultra encode the **filtered video** losslessly with x264.
+  Use `--interpolate` or `--metrics` separately with any profile.
+- Decodable audio tracks stay separate and are loudness-normalized to 48 kHz AAC.
+  FFmpeg probes the first audio frame per track and reports skipped tracks.
+  Silent inputs stay silent unless you add audio. For `--sfx-csv` and
+  `--music-csv`, use a header `file,start,volume` and rows like
+  `tone.wav,1.5,0.4`. Paths are relative to the CSV. Sounds mix into the
+  first track at the given seconds and linear gain.
+- `--watermark logo.png` adds a bottom-right image. `--subtitles captions.srt`
+  burns in captions.
+- `-o DIR` defaults to the input folder. Existing paths are refused. Use a
+  fresh directory to repeat an export. Publication requires hard links.
+  `--parallel N` runs up to N exports together (default 2). `--dry-run`
+  probes the input and prints the commands without writing files.
+  `--keep-temp` retains the staging folder.
 
-```
-your-video_SwiftApex_YT1080p.mp4          # YouTube 16:9 (if --youtube)
-your-video_SwiftApex_TT1080x1920.mp4      # TikTok 9:16 (if --tiktok)
-your-video_SwiftApex_IG1080x1080.mp4      # Instagram 1:1 (if --instagram)
-your-video_SwiftApex_REELS1080x1350.mp4   # Reels 4:5 (if --reels)
-your-video_SwiftApex_CIN3840x1600.mp4     # Cinematic 21:9 (if --cinematic)
-```
+## Compatibility and tests
 
-Each filename includes:
-- Original name
-- Unique ID (SwiftApex, MegaStorm, etc.)
-- Format identifier
-- All at YouTube-optimized quality
+The Max and Ultra Python scripts, Bash and PowerShell forward to the same
+tool. Bash keeps `-c`, `-p`, `--output` and the three-format `--all`.
+PowerShell accepts `.\VideoMagic.ps1 -InputFile clip.mp4 -YouTube -NoOpen`.
+Its `auto` encoder uses CPU. The old unused `-OverlaysCsv` now reports an error.
 
-## 🎯 Testing Checklist
-
-When you test, check for:
-
-- [ ] **GPU Detection** - Does it find your NVIDIA card?
-- [ ] **Crop Quality** - Does the 8% crop remove HUD nicely?
-- [ ] **Export Quality** - Do videos look sharp on YouTube?
-- [ ] **Audio** - Is loudness normalized properly?
-- [ ] **File Sizes** - Are they reasonable (not too big/small)?
-- [ ] **Processing Speed** - How long for your typical clip?
-- [ ] **Aspect Ratios** - Do TikTok/Instagram crops look good?
-
-## 🐛 Known Limitations (For Testing)
-
-1. **Audio mixing not yet implemented** - Coming in v1.1
-   - SFX CSV
-   - Music CSV
-   - Voice priority ducking
-
-2. **Text overlays not yet implemented** - Coming in v1.1
-   - Subtitles burning
-   - Custom text overlays
-   - Watermarks
-
-3. **MGS Alert effect** - Needs testing
-   - Freeze frame
-   - Zoom
-   - Sound cue
-
-4. **Parallel exports** - Test if it actually speeds things up
-
-## 📝 Test Results Template
-
-When you test, note:
-
-```
-Test Date: ___________
-Version Tested: Python / Bash / PowerShell
-Input Video: __________
-Input Size: _____ MB
-Input Duration: _____ seconds
-
-Results:
-- GPU Detected: Yes / No (_____)
-- Processing Time: _____ seconds
-- Output Quality: Excellent / Good / Fair / Poor
-- File Size: _____ MB (___% of original)
-- Crop Accuracy: Perfect / Good / Needs Adjustment
-- Audio Quality: Excellent / Good / Fair / Poor
-
-Issues Found:
-1.
-2.
-3.
-
-What Worked Well:
-1.
-2.
-3.
-```
-
-## 🔍 Troubleshooting
-
-### "FFmpeg not found"
-- Install ffmpeg (see Installation Requirements above)
-- On Windows: Add `C:\ffmpeg\bin` to PATH
-
-### "GPU not detected"
-- Make sure you have latest GPU drivers
-- NVIDIA: Download from nvidia.com
-- Intel: Check for Intel Media SDK
-- AMD: Check for AMD AMF support
-
-### "Script won't run"
-- Python: `chmod +x video-magic.py`
-- Bash: `chmod +x video-magic.sh`
-- PowerShell: `Set-ExecutionPolicy RemoteSigned -Scope CurrentUser`
-
-### "Out of memory"
-- Reduce `--parallel` to 1
-- Use `--preset fast` instead of quality
-- Close other applications
-
-## 🚀 Next Steps After Testing
-
-Once you've tested and are happy:
-1. Let me know what works/doesn't work
-2. I'll fix any bugs you find
-3. We'll add the advanced features (audio mixing, overlays, etc.)
-4. Push to GitHub with full documentation
-
-## 📧 Feedback
-
-Test each version and let me know:
-- Which version do you prefer?
-- Any crashes or errors?
-- Quality issues?
-- Feature requests?
-- Performance problems?
-
----
-
-**Generated:** $(date)
-**For:** Mykolas (miciu)
-**Purpose:** Video editing workflow optimization
+Run `python3 -m unittest discover -s tests -v` with Bash installed. Tests
+generate temporary clips, encode on CPU and inspect the outputs with
+ffprobe. The PowerShell smoke test runs when `pwsh` is available.
+GitHub Actions requires it on Linux, macOS and Windows and also drives the
+page in Chromium, WebKit and Firefox. To repeat the browser checks, install
+`playwright==1.62.0`, run `python3 -m playwright install --with-deps`, then
+`python3 tests/browser_flow.py`. Each browser test compares its MP4 with
+a CLI export using SHA-256 on the same machine.

@@ -1,0 +1,50 @@
+{
+  "youtube": {
+    "label": "YouTube",
+    "scope": "Verified YouTube uploads",
+    "checked": "2026-12-29",
+    "source": "https://support.google.com/youtube/answer/71673?hl=en",
+    "seconds": 43200, "bytes": 256000000000, "verification_after": 900,
+    "safe_percent": [8, 12]
+  },
+  "tiktok": {
+    "label": "TikTok",
+    "scope": "TikTok app uploads",
+    "checked": "2026-12-29",
+    "source": "https://developers.tiktok.com/doc/content-posting-api-media-transfer-guide",
+    "seconds": null, "bytes": null,
+    "safe_percent": [16, 24]
+  },
+  "instagram": {
+    "label": "Instagram",
+    "scope": "Square feed uploads",
+    "checked": "2026-12-29",
+    "source": "https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/",
+    "seconds": null, "bytes": null,
+    "safe_percent": [10, 16]
+  },
+  "reels": {
+    "label": "Reels",
+    "scope": "Instagram Reels publishing API",
+    "checked": "2026-12-29",
+    "source": "https://developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media/",
+    "minimum": 3, "seconds": 900, "bytes": 300000000,
+    "fps": [23, 60], "preferred_ratio": [9, 16],
+    "safe_percent": [14, 22]
+  },
+  "cinematic": {
+    "label": "Cinematic",
+    "scope": "Custom wide format",
+    "checked": "2026-12-29",
+    "source": "No specific upload service",
+    "seconds": null, "bytes": null,
+    "safe_percent": [8, 12]
+  },
+  "guidance": {
+    "checked": "2026-12-29",
+    "source": "VideoMagic editing heuristics, including safe_percent. These are not verified platform limits.",
+    "sample_seconds": 30,
+    "quiet_lufs": -24, "loud_lufs": -10,
+    "bar_fraction": 0.05
+  }
+}
