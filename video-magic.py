@@ -288,8 +288,9 @@ def command(args, target, duration, tracks, extras):
         maps.extend(['-map', f'{stream}:s:0', '-c:s', 'mov_text', '-metadata:s:s:0', 'title=Captions'])
     cmd.extend(['-filter_complex', ';'.join(graph), *maps, *encoding(args), '-pix_fmt', 'yuv420p'])
     if args.cut:
-        # select clears the nominal frame rate on some FFmpeg versions.
-        cmd.extend(['-r:v', str(args.fps)])
+        # select can lose the nominal rate (7.x) or retain the original
+        # EOF timestamp (8.0). Declare the edited timeline to the muxer.
+        cmd.extend(['-r:v', str(args.fps), '-t', str(args.timeline.duration)])
     if args.hdr:
         cmd.extend(['-colorspace', 'bt709', '-color_primaries', 'bt709',
                     '-color_trc', 'bt709', '-color_range', 'tv'])
