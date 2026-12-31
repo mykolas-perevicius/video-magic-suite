@@ -30,6 +30,15 @@
 <input type="range" id="position" min="0" max="100" value="50" aria-label="Focus percentage"><output id="percent">50%</output>
 <button id="point">◇ &nbsp;Set point</button></div>
 <div id="points"></div>
+<div id="tight">
+<div class="row"><h2>Tighten</h2><button id="scan">Find long silences</button></div>
+<p class="hint" id="cutNote">Preview each join. Only accepted cuts affect export.</p>
+<div id="cuts"></div>
+<div id="audition" hidden>
+<div class="pair"><img alt="Before cut" id="before"><img alt="After cut" id="after"></div>
+<p class="hint">Before and after · Listen across the join on the first playable track</p>
+<audio id="listen" controls></audio>
+</div></div>
 </section>
 <div class="row"><h2>Platform crops</h2><button class="link" id="all">Select all</button></div>
 <div id="cards"></div>

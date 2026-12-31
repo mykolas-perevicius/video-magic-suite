@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+import tighten
 from encoders import Processes
 from posting import RULES
 from settings import byte_limit
@@ -67,6 +68,8 @@ def options(payload, clip, captions, saved=None):
         raise ValueError('Use at most 500 focus points.')
     for t, x in points:
         flags += ['--focus-at', str(number(t, 0, clip['duration'])), str(number(x, 0, 100))]
+    for a, b in payload.get('cuts', []):
+        flags += ['--cut', str(number(a, 0, clip['duration'])), str(number(b, 0, clip['duration']))]
     if payload.get('size'):
         flags += ['--max-size', str(number(payload['size'], .01, 100000)) + 'MB']
     if payload.get('caption'):
@@ -237,7 +240,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Content-Security-Policy',
                          "default-src 'none'; script-src 'self'; style-src 'self'; "
-                         "connect-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'; "
+                         "connect-src 'self'; media-src blob:; img-src 'self' blob: data:; frame-ancestors 'none'; "
                          "base-uri 'none'; form-action 'none'")
         self.end_headers()
         self.wfile.write(body)
@@ -276,6 +279,21 @@ class Handler(BaseHTTPRequestHandler):
                 clip = server.clips[data['id']]
                 seek = number(data['time'], 0, clip['duration'])
                 return self.reply(frame(clip, seek), 'image/jpeg')
+            if self.path in ('/tighten', '/join'):
+                clip = server.clips[data['id']]
+                args = options(data, clip, server.captions)
+                tracks = engine['audio_tracks'](args, clip['audio'])
+                if not tracks:
+                    raise ValueError('Tighten needs a decodable audio track.')
+                duration = args.trim[1]-args.trim[0] if args.trim else clip['duration']
+                inputs = engine['inputs'](args)
+                if self.path == '/tighten':
+                    return self.reply(tighten.proposals(inputs, tracks, duration, args.fps))
+                a, b = data['join']
+                a, b = number(a, 0, duration), number(b, 0, duration)
+                if a >= b:
+                    raise ValueError('Invalid join.')
+                return self.reply(tighten.preview(inputs, tracks[0], a, b, duration), 'audio/wav')
             if self.path == '/motion':
                 clip = server.clips[data['id']]
                 args = options(data, clip, server.captions)
@@ -292,6 +310,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.reply({}, status=404)
             self.reply({'ok': True})
+        except (BrokenPipeError, ConnectionResetError):
+            return  # The browser discarded an obsolete preview.
         except (KeyError, TypeError, OverflowError, RecursionError):
             self.reply({'error': 'Invalid file reference or settings.'}, status=400)
         except (OSError, subprocess.SubprocessError, ValueError) as exc:

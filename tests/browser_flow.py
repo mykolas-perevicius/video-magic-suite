@@ -14,7 +14,7 @@ from playwright.sync_api import expect, sync_playwright
 
 expect.set_options(timeout=15000)
 
-from fixtures import generate
+from fixtures import generate, pauses, probe
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -102,8 +102,30 @@ def check(engine, folder, source):
             print(engine.name, 'saved MB', repr(size), 'restored trim/points', restored, flush=True)
             assert size == '25', size
             assert restored == ('0.06', '0.32', 1), restored
+            # A fresh queue, two suggested gaps, one accepted. Preview creates no post.
+            page.reload()
+            page.locator('#files').set_input_files(source/'pauses.mp4')
+            expect(page.locator('#export')).to_be_enabled()
+            page.locator('#all').click()
+            page.locator('#instagram').check()
+            page.locator('#preset').select_option('fast')
+            page.locator('#captions').set_input_files(source/'pauses.vtt')
+            page.locator('#mode').select_option('track')
+            page.locator('#scan').click()
+            expect(page.get_by_role('button', name='Accept cut')).to_have_count(2)
+            page.get_by_role('button', name='Preview join').first.click()
+            expect(page.locator('#listen')).to_have_attribute('src', re.compile('blob:'))
+            expect(page.locator('#cutNote')).to_contain_text('0.00 s accepted')
+            assert list(output.rglob('*.mp4')) == [path]
+            page.get_by_role('button', name='Accept cut').first.click()
+            page.get_by_role('button', name='Undo cut').click()
+            page.get_by_role('button', name='Accept cut').first.click()
+            page.locator('#export').click()
+            expect(page.locator('#status')).to_contain_text('Saved in', timeout=90000)
+            shortened, = set(output.rglob('*.mp4')) - {path}
+            assert abs(float(probe(shortened)['format']['duration'])-4.7) < .06
             assert not errors and not outside, (errors, outside)
-            print(engine.name, 'PASS: offline, captions, trim, SHA-256, drag, keyframes, error, cancel, auto focus and folder', flush=True)
+            print(engine.name, 'PASS: offline, captions, trim, SHA-256, drag, keyframes, error, cancel, auto focus, folder and Tighten', flush=True)
         except Exception:
             print('Browser errors', errors, 'notice', page.locator('#notice').text_content(),
                   'status', page.locator('#status').text_content(), flush=True)
@@ -144,6 +166,7 @@ if __name__ == '__main__':
             screenshots(pw.chromium, source)
         else:
             generate(source)
+            pauses(source)
             subprocess.run([sys.executable, ROOT/'video-magic.py', source/'with spaces.mp4',
                             '--preset', 'fast', '--fps', '15', '--crop', '0', '--focus', 'right',
                             '--trim', '.05', '.35', '--instagram', '--captions', source/'caption.srt',

@@ -64,3 +64,20 @@ def focus_clips(root):
     ]:
         subprocess.run(['ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i', source,
                         '-c:v', 'libx264', root / (name + '.mp4')], check=True)
+
+
+def pauses(root):
+    """Two gaps, with optional commentary during only the first gap."""
+    source = root / 'pauses.mp4'
+    signal = "if(between(t,1,2.6)+between(t,3.6,5.2),0,0.4*sin(2764*t))"
+    subprocess.run([
+        'ffmpeg', '-v', 'error', '-n', '-f', 'lavfi', '-i',
+        "color=black:s=160x90:r=20:d=6,drawbox=color=white:t=fill:enable='gte(t,5.2)'",
+        '-f', 'lavfi', '-i', f"aevalsrc='{signal}':s=48000:d=6",
+        '-c:v', 'libx264', '-c:a', 'aac', source], check=True)
+    (root / 'pauses.vtt').write_text(
+        'WEBVTT\n\n00:00.500 --> 00:01.500\nFirst\n\n'
+        '00:01.600 --> 00:02.200\nInside gap\n\n'
+        '00:02.700 --> 00:03.500\nMiddle\n\n'
+        '00:05.200 --> 00:05.900\nLast\n')
+    return source

@@ -19,6 +19,7 @@ from fractions import Fraction
 from pathlib import Path
 
 import captions
+import tighten
 from posting import inspect_post
 from framing import contact_sheet, focus_value, framing, keyframes, track
 from settings import byte_limit, parse_with_presets, preset_path, save_preset, seconds
@@ -41,6 +42,10 @@ def parse_args(argv=None):
                         help='left, centre, right, 0–100%% or auto')
     parser.add_argument('--preview', action='store_true', help='only create a PNG crop sheet')
     parser.add_argument('--trim', nargs=2, type=seconds, metavar=('START', 'END'))
+    edit = parser.add_mutually_exclusive_group()
+    edit.add_argument('--tighten', action='store_true', help='list suggested silence cuts without exporting')
+    edit.add_argument('--cut', type=seconds, nargs=2, action='append', metavar=('START', 'END'),
+                      help='accept a cut in seconds relative to the trim (repeatable)')
     parser.add_argument('--max-size', type=byte_limit, help='two-pass file cap, e.g. 25MB')
     parser.add_argument('-o', '--output-dir', '--output', type=Path)
     parser.add_argument('-c', '--crop', type=int, default=8, help='percent per side (0–49)')
@@ -185,7 +190,7 @@ def video_filters(args, width, height, duration):
         scale = f'scale={width}:{height}:flags=lanczos'
     else:
         scale = "scale='round(540*dar)*2':1080:flags=lanczos"
-    if args.preview:
+    if args.preview and not args.cut:
         if args.focus == 'auto' or args.focus_at or args.subtitles:
             filters.append(f'trim=start={max(0, duration/2 - .04)}')
     elif args.interpolate or args.max:
@@ -197,6 +202,10 @@ def video_filters(args, width, height, duration):
         # Bound the CFR timeline without changing the input presentation times.
         frames = max(1, math.floor(duration * args.fps + .5))
         filters.extend([f'fps={args.fps}', f'trim=end_frame={frames}'])
+    if args.cut:
+        filters.append(args.timeline.video())
+        if args.preview:
+            filters.append(f'trim=start={max(0, args.timeline.duration/2 - .04)}')
     filters.append(scale)
     sharpen = '5:5:0.8:3:3:0.4' if args.max or args.ultra else '5:5:0.5:5:5:0.2'
     filters.extend(['setsar=1', 'format=yuv420p', 'unsharp=' + sharpen])
@@ -240,7 +249,7 @@ def audio_tracks(args, count):
 def command(args, target, duration, tracks, extras):
     name, width, height = target
     seek = None
-    if args.preview and args.focus != 'auto' and not args.focus_at and not args.subtitles:
+    if args.preview and not args.cut and args.focus != 'auto' and not args.focus_at and not args.subtitles:
         # Seek once per size instead of decoding half of a long clip repeatedly.
         seek = max(0, duration/2 - .04)
     cmd = inputs(args, seek)
@@ -270,7 +279,7 @@ def command(args, target, duration, tracks, extras):
     for i, source in enumerate(audio):
         # loudnorm can leave a gap before its final output buffer. Re-clock
         # from actual sample counts, preserving both start offset and tail.
-        graph.append(f'{source}atrim=duration={duration},loudnorm=I=-16:TP=-1.5:LRA=11,'
+        graph.append(f'{source}atrim=duration={duration},{args.timeline.audio()}loudnorm=I=-16:TP=-1.5:LRA=11,'
                      f'asetpts=N/SR/TB+STARTPTS[a{i}]')
         maps.extend(['-map', f'[a{i}]'])
     if args.subtitles and args.caption_mode == 'track':
@@ -278,6 +287,9 @@ def command(args, target, duration, tracks, extras):
         cmd.extend(['-f', 'srt', '-i', 'caption.srt'])
         maps.extend(['-map', f'{stream}:s:0', '-c:s', 'mov_text', '-metadata:s:s:0', 'title=Captions'])
     cmd.extend(['-filter_complex', ';'.join(graph), *maps, *encoding(args), '-pix_fmt', 'yuv420p'])
+    if args.cut:
+        # select clears the nominal frame rate on some FFmpeg versions.
+        cmd.extend(['-r:v', str(args.fps)])
     if args.hdr:
         cmd.extend(['-colorspace', 'bt709', '-color_primaries', 'bt709',
                     '-color_trc', 'bt709', '-color_range', 'tv'])
@@ -363,12 +375,21 @@ def export(args, batch=False, monitor=None):
         duration = end - start
     if args.focus_at and args.focus_at[-1][0] > duration + .001:
         raise ValueError('Focus point falls after the end of the trim.')
+    if args.tighten:
+        intervals = tighten.proposals(inputs(args), audio_tracks(args, tracks), duration, args.fps)
+        print(f'{args.input.name}: {len(intervals)} suggested cuts. No edits applied.')
+        for a, b in intervals:
+            print(f'  --cut {a:.3f} {b:.3f}')
+        return True
+    args.timeline = tighten.Timeline(duration, args.fps, args.cut)
     extras = list(mixes(args))
     tracks = list(range(tracks)) if args.preview or args.dry_run else audio_tracks(args, tracks)
     expected = max(len(tracks), int(bool(extras)))
     destination = (args.output_dir or args.input.parent).absolute()
     jobs = list(targets(args))
     commands = [command(args, job, duration, tracks, extras) for job in jobs]
+    source_duration = duration
+    duration = args.timeline.duration
     if args.dry_run:
         print(f'Stage in a private directory under {destination}')
         if args.subtitles:
@@ -411,7 +432,7 @@ def export(args, batch=False, monitor=None):
         (stage / 'link-target').unlink()
         test.unlink()
         if args.subtitles:
-            captions.normalize(args.subtitles, stage / 'caption.srt', duration)
+            captions.normalize(args.subtitles, stage / 'caption.srt', source_duration, args.timeline)
         start = time.monotonic()
         if args.focus_at:
             keyframes(args.focus_at, stage)
@@ -476,13 +497,13 @@ ERRORS = (OSError, ValueError, csv.Error, subprocess.CalledProcessError)
 
 
 def main(args):
-    if args.save_preset and not args.dry_run:
+    if args.save_preset and not args.dry_run and not args.tighten:
         path = preset_path(args.settings_dir, args.save_preset)
         if os.path.lexists(path):
             raise FileExistsError(f'Preset already exists: {path}')
     if not args.input.is_dir():
         export(args)
-        if args.save_preset and not args.dry_run:
+        if args.save_preset and not args.dry_run and not args.tighten:
             save_preset(args)
         return
     root = args.output_dir or args.input / 'exports'
@@ -503,10 +524,11 @@ def main(args):
         except ERRORS as exc:
             print(f'Failed {path.name}: {exc}', file=sys.stderr)
             failed += 1
-    print(f"{done} {'planned' if args.dry_run else 'finished'}, {skipped} skipped, {failed} failed")
+    action = 'analyzed' if args.tighten else 'planned' if args.dry_run else 'finished'
+    print(f'{done} {action}, {skipped} skipped, {failed} failed')
     if failed:
         sys.exit(1)
-    if (done or skipped) and args.save_preset and not args.dry_run:
+    if (done or skipped) and args.save_preset and not args.dry_run and not args.tighten:
         save_preset(args)
 
 

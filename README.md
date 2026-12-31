@@ -20,11 +20,30 @@ a local copy of each clip and its exports.
 
 Drop clips or a folder, scrub the frame and drag the horizontal focus.
 Choose **Set point** to start a path, then scrub and drag again. The five
-thumbnails show framing. Click to toggle sizes. The same settings apply
-to every clip in the queue. Saved presets come from `~/.videomagic`.
+thumbnails show framing. Click to toggle sizes. Trim, focus points, captions and cuts stay
+with each clip. Format, speed and size settings apply to the queue. Saved presets come from `~/.videomagic`.
 Progress uses FFmpeg timestamps. Cancel stops the active encode and the
 rest of the queue. Completed clips remain in new subfolders of `exports/`
 (or start with `-o DIR`). Refresh to start a fresh queue.
+
+## Tighten
+
+Choose **Find long silences** on a clip. VideoMagic looks for at least a
+second below −38 dB on every playable source track. It leaves about 150 ms
+at each edge and rounds to video frames. **Preview join** shows the frames
+on either side and plays up to a second of audio from each side on the first
+playable track. Only **Accept cut** adds a cut to the export. You can undo
+it before exporting. Changing the trim, frame rate or preset clears proposals.
+
+```sh
+python3 video-magic.py clip.mp4 --tighten
+python3 video-magic.py clip.mp4 --cut 1.15 2.45 --cut 3.75 5.05 --captions words.vtt --youtube
+```
+
+The first command lists suggestions without creating a video. Copy only
+the ranges you want into the second command. Times refer to the original
+trimmed timeline, even for later cuts. Both caption modes follow the edits.
+A cue entirely inside a cut disappears. The source is never modified.
 
 ## Captions and posting checks
 
@@ -110,7 +129,8 @@ or use `--all-formats` for all five crops with square pixels.
   `--max` deinterlaces flagged frames, sharpens and interpolates motion.
   Max and lossless Ultra encode the **filtered video** losslessly with x264.
   Use `--interpolate` or `--metrics` separately with any profile.
-- Audio tracks stay separate and are loudness-normalized to 48 kHz AAC.
+- Decodable audio tracks stay separate and are loudness-normalized to 48 kHz AAC.
+  FFmpeg probes the first audio frame per track and reports skipped tracks.
   Silent inputs stay silent unless you add audio. For `--sfx-csv` and
   `--music-csv`, use a header `file,start,volume` and rows like
   `tone.wav,1.5,0.4`. Paths are relative to the CSV. Sounds mix into the

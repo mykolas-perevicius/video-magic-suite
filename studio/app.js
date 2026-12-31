@@ -15,7 +15,7 @@ async function api(path, data = {}, file = null) {
     method: 'POST', headers, body: file || JSON.stringify(data), redirect: 'error'
   });
   if (!res.ok) throw Error((await res.json()).error || 'This action is unavailable.');
-  return path === 'frame' ? res.blob() : res.json();
+  return ['frame','join'].includes(path) ? res.blob() : res.json();
 }
 function notice(reason = '') {
   $('notice').textContent = reason.message || reason;
@@ -128,6 +128,7 @@ async function select(item) {
   motionRevision++;
   motion = null;
   clip = item;
+  drawCuts();
   $('drop').hidden = true;
   $('editor').hidden = false;
   $('name').textContent = clip.name;
@@ -335,6 +336,7 @@ function settings(item) {
   return {id:item.id, preset:speed, saved, sites:selected(), fps:+$('fps').value, crop:+$('crop').value,
     trim:start || end!==item.duration ? [start,end] : null, size:+$('size').value,
     focus:auto ? 'auto' : position, points:points.map(([t,x])=>[+(t-start).toFixed(6),x]),
+    cuts:(item.cuts || []).filter(c => c.accepted).map(c => c.range),
     caption:caption?.id, mode, check:$('check').checked};
 }
 function report(item, r) {
@@ -393,3 +395,76 @@ $('export').onclick = async () => {
     $('busy').hidden = true; $('export').hidden = false; refresh();
   }
 };
+
+// Suggestions and accepted ranges belong to one clip's trimmed timeline.
+let auditionId = 0;
+function closePreview() {
+  auditionId++;
+  $('listen').pause();
+  $('audition').hidden = true;
+  for (const id of ['before','after','listen']) {
+    URL.revokeObjectURL($(id).src);
+    $(id).removeAttribute('src');
+  }
+}
+function analysisParams() {
+  return {id:clip.id, sites:['instagram'], preset:'fast', fps:+$('fps').value, crop:0,
+          focus:50, trim:[+$('start').value,+$('end').value]};
+}
+async function audition([a,b]) {
+  closePreview();
+  const n = auditionId, params = analysisParams(), [start] = params.trim;
+  const blobs = await Promise.all([
+    api('frame', {id:clip.id, time:start+Math.max(0,a-.05)}),
+    api('frame', {id:clip.id, time:start+b}),
+    api('join', {...params, join:[a,b]})
+  ]);
+  if (n !== auditionId) return;
+  ['before','after','listen'].forEach((id,i) => { $(id).src = URL.createObjectURL(blobs[i]); });
+  $('audition').hidden = false;
+  $('listen').play().catch(() => {}); // Native controls remain available if autoplay is blocked.
+}
+function drawCuts() {
+  closePreview();
+  $('cuts').replaceChildren();
+  const cuts = clip.cuts || [];
+  const seconds = cuts.reduce((sum,c) => sum + (c.accepted ? c.range[1]-c.range[0] : 0), 0);
+  $('cutNote').textContent = !clip.cuts ? 'Preview each join. Only accepted cuts affect export.' :
+    !cuts.length ? 'No long silences found across all playable tracks.' :
+    cuts.length + ' suggested · ' + seconds.toFixed(2) + ' s accepted for removal';
+  for (const cut of cuts) {
+    const [a,b] = cut.range;
+    const offset = +$('start').value;
+    const row = label('div','');
+    row.className = 'row';
+    const preview = label('button','Preview join');
+    preview.onclick = () => audition(cut.range).catch(notice);
+    const accept = label('button',cut.accepted ? 'Undo cut' : 'Accept cut');
+    accept.setAttribute('aria-pressed', String(cut.accepted));
+    accept.onclick = () => { cut.accepted = !cut.accepted; drawCuts(); };
+    row.append(label('span',clock(offset+a)+' – '+clock(offset+b)),preview,accept);
+    $('cuts').append(row);
+  }
+}
+$('scan').onclick = async () => {
+  const item = clip, previous = item.cuts, params = analysisParams();
+  $('scan').disabled = true;
+  $('scan').textContent = 'Listening…';
+  try {
+    const ranges = await api('tighten',params);
+    const edit = editFor(item);
+    if (previous !== item.cuts || edit.start !== params.trim[0] || edit.end !== params.trim[1]
+        || params.fps !== +$('fps').value) return;
+    item.cuts = ranges.map(range => ({range, accepted:previous?.some(c =>
+      c.accepted && c.range[0]===range[0] && c.range[1]===range[1]) || false}));
+    if (clip === item) drawCuts();
+  } catch(err) { notice(err); }
+  finally { $('scan').disabled = false; $('scan').textContent = 'Find long silences'; }
+};
+for (const id of ['start','end','fps','preset']) {
+  $(id).addEventListener('input', () => {
+    if (id === 'fps' || id === 'preset') clips.forEach(item => { item.cuts = null; });
+    else clip.cuts = null;
+    drawCuts();
+  });
+}

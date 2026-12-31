@@ -23,7 +23,7 @@ def display(ms):
     return f'{hours:02}:{minutes:02}:{seconds:02},{ms:03}'
 
 
-def normalize(source, target, duration):
+def normalize(source, target, duration, timeline=None):
     if source.suffix.lower() not in ('.srt', '.vtt') or source.stat().st_size > 4_000_000:
         raise ValueError('Choose an SRT or VTT file under 4 MB.')
     # A whitespace-only WebVTT payload line is not an empty line.
@@ -45,6 +45,8 @@ def normalize(source, target, duration):
         text = html.unescape(re.sub('<[^>]*>', '', ' '.join(lines[1:])))
         text = ' '.join(text.split()).translate(str.maketrans({'{': '(', '}': ')', '\\': '/', '<': '‹', '>': '›'}))
         end = min(end, round(duration*1000))
+        if timeline:
+            start, end = timeline.output_ms(start), timeline.output_ms(end)
         if end <= start or not text:
             continue
         # Split long cues into successive two-line pages on the same timeline.
